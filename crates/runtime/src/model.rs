@@ -1,49 +1,109 @@
-//! FP32 inference engine for the decoder-only BYVA architecture (D-0013).
+//! Inference engine for the decoder-only BYVA architecture (D-0013).
 //!
 //! The engine mirrors the PyTorch reference trainer (`training/train.py`)
 //! numerically: pre-norm blocks, causal multi-head attention without biases,
 //! exact-erf GELU MLP without biases, learned absolute positions, and tied
 //! token-embedding/output weights by default. Decode steps run against a
 //! preallocated KV cache; no per-token allocation happens on the hot path
-//! (D-0019). Computation is scalar fp32; SIMD backends arrive behind this
-//! interface in Phase 7.
+//! (D-0019). The default [`Precision::Fp32`] path is scalar fp32 and is
+//! pinned bit-for-bit by the D-0023 golden fixture; [`Precision::Int8`]
+//! stores the large weight matrices as symmetric per-row int8 with fp32
+//! accumulation (see [`crate::quant`]).
 
 use byva_model::ModelConfig;
 
 use crate::error::RuntimeError;
+use crate::quant::QuantizedMatrix;
 use crate::weights::Weights;
+
+/// Numerical precision of the decode weight path.
+///
+/// [`Precision::Fp32`] mirrors the training reference bit-for-bit and backs
+/// the D-0023 golden fixture. [`Precision::Int8`] stores the large matmul
+/// weights (token embedding / tied head and the four per-layer matrices) as
+/// symmetric per-row int8 with fp32 activation and accumulation; norms, the
+/// position embedding, and the KV cache always stay fp32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Precision {
+    /// Full fp32 weights (reference path).
+    Fp32,
+    /// Weight-only int8 for the large matrices (Phase 7, D-0019).
+    Int8,
+}
 
 /// LayerNorm epsilon matching `torch.nn.LayerNorm`'s default.
 const LAYER_NORM_EPSILON: f64 = 1e-5;
+
+/// A weight matrix in either engine precision.
+#[derive(Debug, Clone)]
+enum WeightMatrix {
+    Fp32(Vec<f32>),
+    Int8(QuantizedMatrix),
+}
+
+impl WeightMatrix {
+    fn build(
+        values: Vec<f32>,
+        rows: usize,
+        cols: usize,
+        precision: Precision,
+    ) -> Result<Self, RuntimeError> {
+        match precision {
+            Precision::Fp32 => Ok(Self::Fp32(values)),
+            Precision::Int8 => Ok(Self::Int8(QuantizedMatrix::from_fp32(&values, rows, cols)?)),
+        }
+    }
+
+    /// Computes `weight @ x` into `out`.
+    fn matvec(&self, x: &[f32], out: &mut [f32]) {
+        match self {
+            Self::Fp32(matrix) => {
+                for (row, out_slot) in matrix.chunks_exact(x.len()).zip(out.iter_mut()) {
+                    *out_slot = dot(row, x);
+                }
+            }
+            Self::Int8(matrix) => matrix.matvec(x, out),
+        }
+    }
+
+    /// Copies one output row (dequantized for int8) into `out`.
+    fn copy_row(&self, row: usize, cols: usize, out: &mut [f32]) {
+        match self {
+            Self::Fp32(matrix) => out.copy_from_slice(&matrix[row * cols..(row + 1) * cols]),
+            Self::Int8(matrix) => matrix.dequantize_row(row, out),
+        }
+    }
+}
 
 /// Per-layer weight views consumed by the engine.
 #[derive(Debug, Clone)]
 struct LayerWeights {
     norm_attn_gain: Vec<f32>,
     norm_attn_bias: Vec<f32>,
-    qkv_weight: Vec<f32>,
-    attn_out_weight: Vec<f32>,
+    qkv_weight: WeightMatrix,
+    attn_out_weight: WeightMatrix,
     norm_mlp_gain: Vec<f32>,
     norm_mlp_bias: Vec<f32>,
-    mlp_in_weight: Vec<f32>,
-    mlp_out_weight: Vec<f32>,
+    mlp_in_weight: WeightMatrix,
+    mlp_out_weight: WeightMatrix,
 }
 
 /// A fully loaded inference model.
 ///
-/// Construct with [`InferenceModel::from_weights`]; create a per-generation
+/// Construct with [`InferenceModel::from_weights`] (fp32) or
+/// [`InferenceModel::from_weights_with_precision`]; create a per-generation
 /// state with [`InferenceModel::new_session`]; advance it token by token with
 /// [`Session::step`].
 #[derive(Debug, Clone)]
 pub struct InferenceModel {
     config: ModelConfig,
     attention_scale: f32,
-    token_embedding: Vec<f32>,
+    token_embedding: WeightMatrix,
     position_embedding: Vec<f32>,
     layers: Vec<LayerWeights>,
     final_norm_gain: Vec<f32>,
     final_norm_bias: Vec<f32>,
-    lm_head: Option<Vec<f32>>,
+    lm_head: Option<WeightMatrix>,
 }
 
 /// Greedy-decode state with preallocated KV cache and activation buffers.
@@ -52,17 +112,16 @@ pub struct Session {
     d_model: usize,
     n_heads: usize,
     head_dim: usize,
-    ffn_hidden: usize,
     vocab_size: u32,
     max_seq_len: usize,
     position: usize,
     attention_scale: f32,
-    token_embedding: Vec<f32>,
+    token_embedding: WeightMatrix,
     position_embedding: Vec<f32>,
     layers: Vec<LayerWeights>,
     final_norm_gain: Vec<f32>,
     final_norm_bias: Vec<f32>,
-    lm_head: Option<Vec<f32>>,
+    lm_head: Option<WeightMatrix>,
     residual: Vec<f32>,
     normed: Vec<f32>,
     qkv: Vec<f32>,
@@ -77,8 +136,21 @@ pub struct Session {
 }
 
 impl InferenceModel {
-    /// Consumes validated weights and builds an inference model.
+    /// Consumes validated weights and builds an fp32 inference model.
     pub fn from_weights(weights: Weights) -> Result<Self, RuntimeError> {
+        Self::from_weights_with_precision(weights, Precision::Fp32)
+    }
+
+    /// Consumes validated weights and builds an inference model at the
+    /// requested weight precision.
+    ///
+    /// # Errors
+    /// Fails when a tensor is missing or non-finite, or when int8
+    /// quantization fails.
+    pub fn from_weights_with_precision(
+        weights: Weights,
+        precision: Precision,
+    ) -> Result<Self, RuntimeError> {
         let config = weights.config();
         config.validate()?;
 
@@ -90,30 +162,63 @@ impl InferenceModel {
                     name: name.to_string(),
                 })
         };
+        let d = config.d_model as usize;
+        let vocab = config.vocab_size as usize;
+        let ffn = config.ffn_hidden as usize;
 
         let mut layers = Vec::with_capacity(config.n_layers as usize);
         for layer in 0..config.n_layers {
             layers.push(LayerWeights {
                 norm_attn_gain: take(&format!("blocks.{layer}.norm_attn.weight"))?,
                 norm_attn_bias: take(&format!("blocks.{layer}.norm_attn.bias"))?,
-                qkv_weight: take(&format!("blocks.{layer}.attention.qkv.weight"))?,
-                attn_out_weight: take(&format!("blocks.{layer}.attention.out.weight"))?,
+                qkv_weight: WeightMatrix::build(
+                    take(&format!("blocks.{layer}.attention.qkv.weight"))?,
+                    3 * d,
+                    d,
+                    precision,
+                )?,
+                attn_out_weight: WeightMatrix::build(
+                    take(&format!("blocks.{layer}.attention.out.weight"))?,
+                    d,
+                    d,
+                    precision,
+                )?,
                 norm_mlp_gain: take(&format!("blocks.{layer}.norm_mlp.weight"))?,
                 norm_mlp_bias: take(&format!("blocks.{layer}.norm_mlp.bias"))?,
-                mlp_in_weight: take(&format!("blocks.{layer}.mlp.0.weight"))?,
-                mlp_out_weight: take(&format!("blocks.{layer}.mlp.2.weight"))?,
+                mlp_in_weight: WeightMatrix::build(
+                    take(&format!("blocks.{layer}.mlp.0.weight"))?,
+                    ffn,
+                    d,
+                    precision,
+                )?,
+                mlp_out_weight: WeightMatrix::build(
+                    take(&format!("blocks.{layer}.mlp.2.weight"))?,
+                    d,
+                    ffn,
+                    precision,
+                )?,
             });
         }
         let lm_head = if config.tie_embeddings {
             None
         } else {
-            Some(take("lm_head.weight")?)
+            Some(WeightMatrix::build(
+                take("lm_head.weight")?,
+                vocab,
+                d,
+                precision,
+            )?)
         };
 
         Ok(Self {
             attention_scale: 1.0 / f32::sqrt((config.d_model / config.n_heads) as f32),
             config,
-            token_embedding: take("token_embedding.weight")?,
+            token_embedding: WeightMatrix::build(
+                take("token_embedding.weight")?,
+                vocab,
+                d,
+                precision,
+            )?,
             position_embedding: take("position_embedding.weight")?,
             layers,
             final_norm_gain: take("final_norm.weight")?,
@@ -125,6 +230,14 @@ impl InferenceModel {
     /// The validated configuration this model runs.
     pub const fn config(&self) -> ModelConfig {
         self.config
+    }
+
+    /// The weight precision this model was built with.
+    pub const fn precision(&self) -> Precision {
+        match self.token_embedding {
+            WeightMatrix::Fp32(_) => Precision::Fp32,
+            WeightMatrix::Int8(_) => Precision::Int8,
+        }
     }
 
     /// Allocates a fresh greedy-decode session with all buffers preallocated.
@@ -139,7 +252,6 @@ impl InferenceModel {
             d_model: d,
             n_heads: heads,
             head_dim: d / heads,
-            ffn_hidden: ffn,
             vocab_size: config.vocab_size,
             max_seq_len: seq,
             position: 0,
@@ -201,8 +313,8 @@ impl Session {
         let position = self.position;
         let d = self.d_model;
 
-        self.residual
-            .copy_from_slice(&self.token_embedding[token as usize * d..(token as usize + 1) * d]);
+        self.token_embedding
+            .copy_row(token as usize, d, &mut self.residual);
         for (residual_slot, position_slot) in self
             .residual
             .iter_mut()
@@ -218,7 +330,7 @@ impl Session {
                 &layer.norm_attn_bias,
                 &mut self.normed,
             );
-            matvec(&layer.qkv_weight, 3 * d, &self.normed, &mut self.qkv);
+            layer.qkv_weight.matvec(&self.normed, &mut self.qkv);
 
             let cache_base = layer_index * self.max_seq_len * d + position * d;
             self.key_cache[cache_base..cache_base + d].copy_from_slice(&self.qkv[d..2 * d]);
@@ -252,12 +364,9 @@ impl Session {
                     }
                 }
             }
-            matvec(
-                &layer.attn_out_weight,
-                d,
-                &self.attention,
-                &mut self.attention_out,
-            );
+            layer
+                .attn_out_weight
+                .matvec(&self.attention, &mut self.attention_out);
             for (residual_slot, projected) in self.residual.iter_mut().zip(&self.attention_out) {
                 *residual_slot += projected;
             }
@@ -268,21 +377,15 @@ impl Session {
                 &layer.norm_mlp_bias,
                 &mut self.normed,
             );
-            matvec(
-                &layer.mlp_in_weight,
-                self.ffn_hidden,
-                &self.normed,
-                &mut self.mlp_hidden,
-            );
+            layer
+                .mlp_in_weight
+                .matvec(&self.normed, &mut self.mlp_hidden);
             for value in self.mlp_hidden.iter_mut() {
                 *value = gelu(*value);
             }
-            matvec(
-                &layer.mlp_out_weight,
-                d,
-                &self.mlp_hidden,
-                &mut self.mlp_out,
-            );
+            layer
+                .mlp_out_weight
+                .matvec(&self.mlp_hidden, &mut self.mlp_out);
             for (residual_slot, projected) in self.residual.iter_mut().zip(&self.mlp_out) {
                 *residual_slot += projected;
             }
@@ -295,9 +398,7 @@ impl Session {
             &mut self.normed,
         );
         let projection = self.lm_head.as_ref().unwrap_or(&self.token_embedding);
-        for (row, logit) in projection.chunks_exact(d).zip(self.logits.iter_mut()) {
-            *logit = dot(row, &self.normed);
-        }
+        projection.matvec(&self.normed, &mut self.logits);
 
         self.position += 1;
         Ok(&self.logits)
@@ -320,13 +421,6 @@ fn argmax(values: &[f32]) -> u32 {
 /// Dot product; the simple loop lets the compiler auto-vectorize.
 fn dot(left: &[f32], right: &[f32]) -> f32 {
     left.iter().zip(right).map(|(x, y)| x * y).sum()
-}
-
-/// `out = weight * x` for a row-major `[rows, x.len()]` matrix without bias.
-fn matvec(weight: &[f32], rows: usize, x: &[f32], out: &mut [f32]) {
-    for (row, out_slot) in weight.chunks_exact(x.len()).zip(out[..rows].iter_mut()) {
-        *out_slot = dot(row, x);
-    }
 }
 
 /// LayerNorm in f64 internal precision, matching `torch.nn.LayerNorm`.
@@ -410,6 +504,12 @@ mod tests {
         fixture_weights(config)
     }
 
+    fn smoke_tokens(count: usize, vocab: u32) -> Vec<u32> {
+        (0..count)
+            .map(|index| ((index * 509 + 17) % vocab as usize) as u32)
+            .collect()
+    }
+
     #[test]
     fn stepping_is_deterministic_across_sessions() {
         let model = InferenceModel::from_weights(synthetic_weights(&parity_config()))
@@ -448,5 +548,73 @@ mod tests {
         assert_eq!(argmax(&[1.0, 3.0, 3.0, -2.0]), 1);
         assert_eq!(argmax(&[-5.0, -5.0]), 0);
         assert_eq!(argmax(&[0.0]), 0);
+    }
+
+    #[test]
+    fn int8_argmax_tracks_fp32_on_smoke_stream() {
+        let config = parity_config();
+        let fp32_model =
+            InferenceModel::from_weights(synthetic_weights(&config)).expect("fp32 model builds");
+        let int8_model = InferenceModel::from_weights_with_precision(
+            synthetic_weights(&config),
+            Precision::Int8,
+        )
+        .expect("int8 model builds");
+        assert_eq!(int8_model.precision(), Precision::Int8);
+
+        let tokens = smoke_tokens(12, config.vocab_size);
+        let mut fp32_session = fp32_model.new_session();
+        let mut int8_session = int8_model.new_session();
+        let mut max_logit_diff = 0.0f32;
+        for &token in &tokens {
+            let fp32_step = fp32_session.step(token).expect("fp32 step");
+            let fp32_logits = fp32_step.to_vec();
+            let int8_step = int8_session.step(token).expect("int8 step");
+            let int8_logits = int8_step.to_vec();
+            assert_eq!(fp32_session.greedy_token(), int8_session.greedy_token());
+            max_logit_diff = max_logit_diff.max(
+                fp32_logits
+                    .iter()
+                    .zip(int8_logits)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f32::max),
+            );
+        }
+        eprintln!("int8 smoke max logit diff: {max_logit_diff:.3e}");
+        assert!(
+            max_logit_diff <= 0.5,
+            "int8 logit drift {max_logit_diff} exceeds 0.5"
+        );
+    }
+
+    #[test]
+    fn int8_session_is_deterministic_across_sessions() {
+        let config = parity_config();
+        let model = InferenceModel::from_weights_with_precision(
+            synthetic_weights(&config),
+            Precision::Int8,
+        )
+        .expect("int8 model builds");
+        let tokens = smoke_tokens(6, config.vocab_size);
+        let mut first = model.new_session();
+        let mut second = model.new_session();
+        for &token in &tokens {
+            first.step(token).expect("step within limits");
+            second.step(token).expect("step within limits");
+            assert_eq!(first.logits(), second.logits());
+        }
+    }
+
+    #[test]
+    fn int8_builds_with_untied_lm_head() {
+        let mut config = parity_config();
+        config.tie_embeddings = false;
+        let model = InferenceModel::from_weights_with_precision(
+            synthetic_weights(&config),
+            Precision::Int8,
+        )
+        .expect("untied int8 model builds");
+        let mut session = model.new_session();
+        session.step(3).expect("step within limits");
     }
 }

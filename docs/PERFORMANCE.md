@@ -119,13 +119,38 @@ Notes:
   per token) dominates the scalar decode cost; this bounds the scalar fp32
   ceiling and motivates the int8 default path.
 
+## Rust runtime decode, int8 + widening SIMD (Phase 7, D-0019/D-0026)
+
+Recorded 2026-11-28 on the same environment. Same TINY fixture and bench
+protocol (`cargo bench -p byva-runtime --bench decode_bench -- --sample-size
+20`):
+
+| Model | Backend | Median per token | Throughput |
+|---|---|---|---|
+| TINY | scalar fp32 (Phase 5 baseline) | 5.70 ms | 175 tok/s (174.4–176.4) |
+| TINY | scalar fp32 (re-measured, Phase 7) | 5.52 ms | 179.9–182.2 tok/s |
+| TINY | scalar int8 (pre-SIMD, superseded) | 5.67 ms | ~176 tok/s (+1.4% slower than fp32) |
+| TINY | **int8 + AVX2/FMA widening** | **82.11 ms** / 64 tokens → 1.283 ms/token | **769.6–787.7 tok/s** |
+
+- The scalar int8 row is kept as an honest negative intermediate result: a
+  scalar `f32::from(i8) * activation` loop costs the same as the fp32 `dot`
+  (already auto-vectorized by LLVM); the 4x bandwidth cut of 1-byte weights
+  is only realized with widening conversion in vector registers.
+- With the AVX2+FMA widening backend the int8 path is ~4.3x faster than
+  fp32 and meets the D-0019 budget (TINY >= 200 tok/s) at ~3.9x above the
+  bar; the formal claim is recorded in D-0026 and `docs/PHASE7_REPORT.md`.
+- Quality: teacher-forced CE on the real Phase 6 SFT weights, fp32 0.049713
+  vs int8 0.049761 (delta 0.000047, threshold 0.05); identity recall via
+  `generate --precision int8 --chat` decodes the exact byva/BYV sentences.
+
 ## What is deliberately absent
 
 - GPU benchmarks: no GPU in this environment; will be recorded only after
   capability detection and validation on actual hardware (Phase 5/7).
 - Dataset/shard benchmarks: Phase 2 and later.
-- SIMD and quantized-path numbers: the int8/int4 paths and SIMD backends are
-  Phase 7 work behind the D-0023 backend interface.
+- SIMD and quantized-path numbers for the **trainer**: training-side SIMD
+  and int8/int4 training paths remain open work (the recorded SIMD/int8
+  numbers above are runtime decode only, Phase 7).
 
 ## Trainer step baseline: PyTorch reference vs ne2410 Rust trainer (R4, D-0022)
 

@@ -281,3 +281,38 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   built-in identity dataset is authoritative for byva/BYV attribution and
   must not be edited to name any personal identity; full Phase 6 tool-behavior
   evaluations are tracked as open work.
+
+## D-0026 — Phase 7 runtime decode: weight-only int8 + widening SIMD backends; D-0019 throughput claim met
+
+- Status: Accepted
+- Date: 2026-11-28
+- Decision: The runtime gains `Precision { Fp32, Int8 }` and
+  `from_weights_with_precision`. Int8 is weight-only, symmetric per output
+  row (`scale = max|w| / 127`); activations, layer norms, position
+  embedding, and the KV cache stay fp32; the matvec accumulates f32 with a
+  fixed order and applies the row scale once per output row. Quantized
+  matrices: token embedding (also the tied lm_head), per-layer qkv/attn-out/
+  mlp-in/mlp-out, and the untied lm_head. The int8 row product runs through
+  a process-wide backend probed once with `is_x86_feature_detected!`:
+  AVX2+FMA (8-lane widening), SSE4.1 (4-lane), scalar fallback (also the
+  non-x86 path). Unsafe code is confined to the two `#[target_feature]`
+  row-product functions guarded by the probe. `from_weights` remains fp32 so
+  the D-0023 fixture is untouched. `byva-cli generate --precision` is opt-in
+  with default fp32. The D-0019 formal claim TINY >= 200 tok/s is **met** by
+  the int8+SIMD decode path: 779.4 tok/s median (769.64-787.74, criterion,
+  64-token greedy decode) vs 181 tok/s fp32, on the same environment as the
+  Phase 5 baseline (175 tok/s scalar fp32).
+- Rationale: greedy decode is memory-bandwidth bound (the tied lm_head
+  streams 33.5 MB/token fp32); widening the 1-byte weights in vector
+  registers is what realizes the 4x bandwidth cut — the scalar int8 loop was
+  measured ~1.4% slower than fp32 and is recorded as a negative intermediate
+  result. Quality evidence: teacher-forced CE on the real Phase 6 SFT
+  weights is 0.049713 (fp32) vs 0.049761 (int8), delta 0.000047 inside the
+  0.05 threshold (`crates/runtime/tests/quant_quality.rs`, env-gated).
+- Consequences: the CLI default stays fp32 until the int8 CE delta is
+  recorded on a fully trained TINY checkpoint (the current delta is from the
+  smoke-scale d32 gate model); any backend change must keep fixed
+  accumulation order per path and re-run the quality gate and the D-0023
+  fixture; cross-machine bit equality is not guaranteed between SIMD paths
+  and the scalar fallback (last-ulp FMA differences), so quality gates
+  compare with tolerances, not bit equality.
