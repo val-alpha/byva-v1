@@ -12,8 +12,10 @@
 pub mod error;
 pub mod lcg;
 pub mod model;
+pub mod quant;
 pub mod weights;
 
 pub use error::RuntimeError;
-pub use model::{InferenceModel, Session};
+pub use model::{InferenceModel, Precision, Session};
+pub use quant::QuantizedMatrix;
 pub use weights::Weights;

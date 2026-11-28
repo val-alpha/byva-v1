@@ -118,6 +118,7 @@ name = "byva-runtime"
 version = "0.1.0"
 dependencies = [
  "byva-model",
+ "byva-tokenizer",
  "criterion",
  "serde",
  "serde_json",

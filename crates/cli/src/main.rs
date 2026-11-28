@@ -33,7 +33,7 @@ fn run(args: &[String]) -> Result<(), String> {
 
 const fn usage() -> &'static str {
     "usage: byva-cli generate --weights <byva-weights-v1 file> --tokenizer <artifact.json> \
---prompt <text> [--max-new <count>] [--chat]\n       byva-cli convert --checkpoint <training checkpoint> --out <byva-weights-v1 file>\n       byva-cli train --shards <dir with manifest.json> --tokenizer <artifact.json> --out <checkpoint> \
+--prompt <text> [--max-new <count>] [--chat] [--precision fp32|int8]\n       byva-cli convert --checkpoint <training checkpoint> --out <byva-weights-v1 file>\n       byva-cli train --shards <dir with manifest.json> --tokenizer <artifact.json> --out <checkpoint> \
 [--resume] [--steps <count>] [--optimizer adamw|signtrust] [--token-budget <tokens>] \
 [--seq-len <n>] [--d-model <n>] [--layers <n>] [--heads <n>] [--ffn <n>] [--vocab <n>] \
 [--seed <n>] [--lr <f64>] [--warmup <steps>] [--eval-every <steps>] [--log-every <steps>] \
@@ -57,6 +57,7 @@ fn generate(args: &[String]) -> Result<(), String> {
     let mut prompt: Option<String> = None;
     let mut max_new_tokens: u32 = 64;
     let mut chat = false;
+    let mut precision = byva_runtime::Precision::Fp32;
 
     let mut index = 0;
     while index < args.len() {
@@ -70,6 +71,11 @@ fn generate(args: &[String]) -> Result<(), String> {
             "--chat" => {
                 chat = true;
             }
+            "--precision" => match value_at(args, "--precision", &mut index)?.as_str() {
+                "fp32" => precision = byva_runtime::Precision::Fp32,
+                "int8" => precision = byva_runtime::Precision::Int8,
+                other => return Err(format!("--precision must be fp32 or int8; found {other:?}")),
+            },
             "--prompt" => {
                 prompt = Some(value_at(args, "--prompt", &mut index)?);
             }
@@ -90,7 +96,8 @@ fn generate(args: &[String]) -> Result<(), String> {
 
     let tokenizer = load_tokenizer(&tokenizer_path)?;
     let weights = Weights::from_path(&weights_path).map_err(|error| error.to_string())?;
-    let model = InferenceModel::from_weights(weights).map_err(|error| error.to_string())?;
+    let model = InferenceModel::from_weights_with_precision(weights, precision)
+        .map_err(|error| error.to_string())?;
 
     let mut tokens = vec![SpecialToken::Bos.id()];
     if chat {
