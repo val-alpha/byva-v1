@@ -174,6 +174,25 @@ Add dated entries for material decisions. Record superseded decisions rather tha
 - Rationale: single-toolchain reproducibility for a CPU-first product (D-0019); training/inference kernel sharing; deterministic control of RNG and reduction order. Sign-based optimizers halve optimizer state, and the per-layer trust ratio supplies the scale-awareness Adam gets from its second moment at per-layer instead of per-parameter cost; because sign-based methods lose their advantage at small batch sizes (arXiv:2509.01440), SignTrust ships behind a flag with AdamW as the measured default rather than replacing it.
 - Consequences: new crates extend D-0003's six-crate boundary (`byva-tensor`, `byva-autodiff`, `byva-data`, `byva-trainer`); a new Rust-native training checkpoint format `byva-train-rust-checkpoint-v1` is introduced (it does not read PyTorch checkpoints); parity against the Python trainer is a mandatory gate before the Rust path is used for any recorded pretraining run; GPU support stays provisional per D-0005 until hardware validation; SignTrust stays a non-default flag until its gate passes with a recorded comparison.
 - Revision 1 (2026-11-28, R5 measured data, `training/bench_ne2410.py`): the first measured comparison fixes the trust-ratio clamp band provisionally at **0.25-4.0** (unchanged from the provisional design value; the lr sweep 0.25x/0.5x/1x/2x of 1e-3 plus weight decay 5x/10x showed no interior optimum at TINY). Both K6 gates recorded as FAILs, honestly: **throughput 0.10x** vs the fresh PyTorch baseline (0.275 s/step; bar >= 2x) — portable safe Rust auto-vectorization measures ~42 G MAC/s aggregate vs PyTorch's AVX-512 MKL, so the bar is unreachable without explicit SIMD/intrinsics or a GPU backend (candidate R7 work), a revised gate definition, or a D-0008 documented exception; **SignTrust gate FAIL at TINY** (held-out 4.80-6.56 across the sweep vs AdamW 4.4478, eval curves worsening monotonically on the synthetic corpus, batch 8) — consistent with the small-batch caution (arXiv:2509.01440); SignTrust stays a non-default flag and its re-evaluation moves to a larger-batch/corpus setting instead of further TINY tuning. The CPU training-throughput budget lives here (not in D-0019); AdamW remains the only recorded training optimizer until SignTrust passes its gate in a setting where its design hypothesis applies. Full numbers: `docs/PERFORMANCE.md` (R5 section).
+- Revision 2 (2026-11-28, decision on the throughput-gate direction): the
+  open option is decided by recorded evidence as **explicit SIMD/intrinsics
+  for the trainer hot kernels** (option a; milestone R7), not a revised gate
+  definition and not a D-0008 exception. Evidence: the Phase 7 runtime
+  harness (D-0026) measured the same class of change on the same machine —
+  widening SIMD (AVX2+FMA, runtime-detected with a scalar fallback) took
+  greedy decode from 181 tok/s (fp32 scalar) to 779 tok/s (4.3x), while the
+  scalar int8 loop without widening measured ~1.4% slower than fp32; this
+  confirms explicit intrinsics unlock what portable safe Rust leaves on the
+  table (~42 G MAC/s vs PyTorch's AVX-512 MKL). The throughput bar is
+  unchanged (>= 2x vs a fresh PyTorch baseline, currently 0.275 s/step at
+  R5); the trainer SIMD backend must follow the runtime backend discipline:
+  process-wide runtime feature detection, mandatory scalar fallback, fixed
+  accumulation order per path (bit-identical across thread counts),
+  narrowly scoped and documented unsafe, and a full parity gate re-run
+  (current margins 8.9e-07 loss / 5.9e-05 weights, gates 5e-3 / 1e-3).
+  SignTrust stays archived as a non-default flag until a larger-batch/corpus
+  run (unchanged from Revision 1). GPU work stays deferred (no validated
+  hardware).
 
 ## D-0023 — Phase 5 runtime: `byva-weights-v1` container, SplitMix64 parity fixture, scalar fp32 backend first
 
