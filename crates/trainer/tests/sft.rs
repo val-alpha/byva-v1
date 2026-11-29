@@ -4,7 +4,7 @@
 
 mod support;
 
-use byva_data::sha256_hex;
+use byva_data::{Packed, pack, sha256_hex};
 use byva_tokenizer::Tokenizer;
 use byva_trainer::{
     OptimizerKind, SftDataset, SftExample, Trainer, build_dataset, identity_examples,
@@ -19,25 +19,22 @@ fn sft_tokenizer() -> Tokenizer {
 fn sft_model() -> byva_trainer::ModelConfig {
     let mut model = support::test_model();
     model.vocab = 384;
+    model.seq_len = 128;
     model
 }
 
 fn masked_config(steps: u64) -> byva_trainer::TrainConfig {
     let mut config = config(OptimizerKind::AdamW, steps);
     config.model = sft_model();
+    config.token_budget = 128;
     config.eval_every = 2;
     config.eval_rows = 2;
     config
 }
 
 fn dataset_for(examples: &[SftExample], repeat: usize) -> SftDataset {
-    build_dataset(
-        &sft_tokenizer(),
-        examples,
-        repeat,
-        support::test_model().seq_len,
-    )
-    .unwrap_or_else(|e| panic!("{e}"))
+    build_dataset(&sft_tokenizer(), examples, repeat, sft_model().seq_len)
+        .unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn identity_dataset() -> SftDataset {
@@ -55,11 +52,17 @@ fn trainer_from_dataset(steps: u64, dataset: &SftDataset) -> Trainer {
     .unwrap_or_else(|e| panic!("{e}"))
 }
 
+fn base_packed() -> Packed {
+    pack(&support::token_stream_utf8(2600), sft_model().seq_len).unwrap_or_else(|e| panic!("{e}"))
+}
+
 fn base_trainer(path: &std::path::Path, steps: u64) -> Trainer {
-    let train = support::packed_utf8().train().clone();
-    let val = support::packed_utf8().val().clone();
+    let packed = base_packed();
+    let train = packed.train().clone();
+    let val = packed.val().clone();
     let mut config = config(OptimizerKind::AdamW, steps);
     config.model = sft_model();
+    config.token_budget = 128;
     let mut trainer = Trainer::new(config, train, val).unwrap_or_else(|e| panic!("{e}"));
     trainer.run().unwrap_or_else(|e| panic!("{e}"));
     trainer.save(path).unwrap_or_else(|e| panic!("{e}"));
@@ -115,10 +118,10 @@ fn fine_tune_starts_from_base_weights_exactly() {
 fn fine_tune_allows_shorter_seq_len() {
     let base_path = support::temp_ckpt("sft-base-short");
     let _base = base_trainer(&base_path, 2);
-    let dataset = build_dataset(&sft_tokenizer(), &identity_examples(), 12, 4)
-        .unwrap_or_else(|e| panic!("{e}"));
+    let short = vec![SftExample::chat("q", "a")];
+    let dataset = build_dataset(&sft_tokenizer(), &short, 20, 8).unwrap_or_else(|e| panic!("{e}"));
     let mut config = masked_config(2);
-    config.model.seq_len = 4;
+    config.model.seq_len = 8;
     config.token_budget = 32;
     let mut trainer = Trainer::fine_tune(
         &base_path,

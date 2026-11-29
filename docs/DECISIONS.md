@@ -363,3 +363,52 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   d64 requires gradient clipping in the trainer first (with the Python
   parity mirror and fixture re-recording), recorded as the prerequisite;
   the smoke-scale PASS of the identity gate is unaffected.
+## D-0029 — SFT packing root cause and fix: example-aligned windows with boundary-clean loss masking; base overfit and AdamW eps recorded as training findings
+
+- Status: Accepted
+- Date: 2026-11-29
+- Decision: The recurring SFT failures (identity/tool gate loss floors
+  ~1.6-1.8 and JSON-loop spam at generation, identical across d32, d64,
+  16L, and curriculum configs) are traced to `build_dataset` packing, not
+  to capacity, learning rate, or curriculum. Flat `seq_len + 1` slicing of
+  the rendered stream cut examples mid-conversation: 29.9% of loss-1
+  tokens (1661/5550, quantified by a tokenizer-mirroring simulation of the
+  24-example add set) sat in windows without that example's `<|bos|>`, so
+  response tokens were supervised without their prompt context —
+  contradictory targets that no configuration could fit. The gate that
+  converged (identity, 0.0644) did so only because its responses are a
+  constant template learnable without prompt context. `build_dataset` is
+  fixed in two linked steps: the rendered stream is split at each
+  example's `<|bos|>` (BOS never occurs inside content), each example span
+  is chunked into `seq_len + 1` windows with the trailing partial window
+  padded by `<|pad|>` (loss weight 0.0), and loss positions in windows
+  that do not start at an example boundary are masked out entirely. This
+  also fixes a second fragmentation effect specific to learned absolute
+  position embeddings (D-0013): flat windows placed the same conversation
+  at varying absolute positions while inference always starts BOS at
+  position 0, so the inference alignment was almost never supervised.
+  Pretraining packing (`byva_data::pack`) and its parity fixtures are
+  untouched. Two supporting training findings are recorded with it: (1)
+  an overfit base checkpoint (4000-step d64 base) hurts SFT — SFT from a
+  100-step base (held-out 6.54) converges where the overfit base
+  plateaued; bases for SFT must be underfit, not converged; (2) the AdamW
+  epsilon is exposed as `--eps` (config default 1e-8, validated positive)
+  because the default 1e-8 made high-lr SFT runs explode; eps 1e-5
+  stabilizes lr 1e-3 but the stable productive regime remains lr 3e-4
+  (lr 1e-3 oscillates at held-out 2.5-3.2 even with eps and clipping).
+- Rationale: masking alone removed the contradictory targets but left the
+  position fragmentation — the first post-fix run crashed the loss below
+  the old plateau (held-out 0.83 vs 1.63) yet still failed held-out
+  generation (0/8, model never or wrongly emitted `<|call|>`); teacher
+  forcing through the Python reference showed P(`<|call|>`) only 0.06 at
+  the inference alignment. Example-aligned windows make the training
+  positions identical to the inference positions, which is the
+  semantically correct supervision for a learned-position model.
+- Consequences: SFT datasets now spend windows on padding (one example per
+  window at smoke scale) and the `byva_data::pack` equivalence tests are
+  replaced by alignment invariants (every window starts at `<|bos|>`,
+  continuation windows are fully masked); any change to SFT packing or
+  masking must re-run the trainer suite and the Phase 6 gate; the staged
+  curriculum (add-only, then add+multiply, then the built-in 66-example
+  set) remains the gate procedure, and gate numbers are recorded in
+  `docs/PHASE6_REPORT.md` (addendum 4).

@@ -454,9 +454,21 @@ pub fn render_stream(
     Ok((stream, flags))
 }
 
-/// Packs the rendered stream exactly like [`byva_data::pack`] (non-overlapping
-/// `seq_len + 1` windows, trailing partial window dropped, `(n / 10) * 9`
-/// train split) and derives the per-position loss masks from the flags.
+/// Packs the rendered stream into example-aligned windows and derives the
+/// per-position loss masks from the flags.
+///
+/// The stream is split at each example's `<|bos|>` (every rendered example
+/// starts with BOS, and BOS never occurs inside content), then each example
+/// span is chunked into `seq_len + 1` windows; a span's trailing partial
+/// window is padded with `<|pad|>` (loss weight 0.0), and the `(n / 10) * 9`
+/// train split applies over the resulting windows.
+///
+/// This keeps the learned absolute positions of a conversation identical
+/// between training and inference: a window always starts at the example's
+/// `<|bos|>`, never mid-conversation. A window that starts mid-example (a
+/// continuation chunk of a long example) predicts response tokens without
+/// their prompt context (an unpredictable, contradictory target), so its
+/// loss positions are all masked out — supervision stays boundary-clean.
 pub fn build_dataset(
     tokenizer: &Tokenizer,
     examples: &[SftExample],
@@ -469,14 +481,38 @@ pub fn build_dataset(
     }
     let (stream, flags) = render_stream(tokenizer, examples, repeat)?;
     let window_len = seq_len + 1;
+    let bos = SpecialToken::Bos.id().get();
+    let pad = SpecialToken::Pad.id().get();
+    let mut boundaries: Vec<usize> = stream
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| **token == bos)
+        .map(|(index, _)| index)
+        .collect();
+    boundaries.push(stream.len());
     let mut windows: Vec<Vec<u32>> = Vec::new();
     let mut window_flags: Vec<Vec<f32>> = Vec::new();
-    let mut start = 0usize;
-    while start + window_len <= stream.len() {
-        windows.push(stream[start..start + window_len].to_vec());
-        let targets = &flags[start + 1..start + 1 + seq_len];
-        window_flags.push(targets.to_vec());
-        start += window_len;
+    for pair in boundaries.windows(2) {
+        let start = pair[0];
+        let end = pair[1];
+        let mut offset = start;
+        while offset < end {
+            let take = (end - offset).min(window_len);
+            let mut window = stream[offset..offset + take].to_vec();
+            let mut targets = flags[offset + 1..offset + take].to_vec();
+            if offset > start {
+                for target in targets.iter_mut() {
+                    *target = 0.0;
+                }
+            }
+            while window.len() < window_len {
+                window.push(pad);
+                targets.push(0.0);
+            }
+            windows.push(window);
+            window_flags.push(targets);
+            offset += take;
+        }
     }
     if windows.is_empty() {
         return Err(invalid(format!(
@@ -672,24 +708,70 @@ mod tests {
         );
     }
 
+    fn short_examples(count: usize) -> Vec<SftExample> {
+        (0..count)
+            .map(|index| example(&format!("q{index} abc"), &format!("a{index} abc")))
+            .collect()
+    }
+
     #[test]
-    fn packing_matches_pack_split_formula() {
+    fn packing_aligns_windows_to_example_boundaries() {
         let tokenizer = tiny_tokenizer();
-        let body = "lorem ipsum dolor sit amet ".repeat(12);
-        let examples: Vec<SftExample> = (0..8)
-            .map(|index| example(&format!("q{index} {body}"), &format!("a{index} {body}")))
-            .collect();
-        let (stream, _) = render_stream(&tokenizer, &examples, 3).unwrap_or_else(|e| panic!("{e}"));
-        let dataset = build_dataset(&tokenizer, &examples, 3, 16).unwrap_or_else(|e| panic!("{e}"));
-        let packed = byva_data::pack(&stream, 16).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(dataset.packed, packed);
+        let examples = short_examples(8);
+        let seq_len = 16;
+        let dataset =
+            build_dataset(&tokenizer, &examples, 3, seq_len).unwrap_or_else(|e| panic!("{e}"));
+        let bos = SpecialToken::Bos.id().get();
+        let pad = SpecialToken::Pad.id().get();
         assert_eq!(
             dataset.train_mask.len(),
-            dataset.packed.train().count() * 16
+            dataset.packed.train().count() * seq_len
         );
-        assert_eq!(dataset.val_mask.len(), dataset.packed.val().count() * 16);
+        assert_eq!(
+            dataset.val_mask.len(),
+            dataset.packed.val().count() * seq_len
+        );
+        for split in [dataset.packed.train(), dataset.packed.val()] {
+            for window in 0..split.count() {
+                let inputs = &split.x()[window * seq_len..(window + 1) * seq_len];
+                let targets = &split.y()[window * seq_len..(window + 1) * seq_len];
+                assert_eq!(inputs[0], bos, "window {window} must start at <|bos|>");
+                assert_eq!(targets[seq_len - 1], pad, "short examples pad their window");
+            }
+        }
         assert!(dataset.train_mask.contains(&1.0));
         assert!(dataset.train_mask.contains(&0.0));
+    }
+
+    #[test]
+    fn loss_positions_without_example_context_are_masked() {
+        let tokenizer = tiny_tokenizer();
+        let body = "lorem ipsum dolor sit amet ".repeat(4);
+        let examples: Vec<SftExample> = (0..8)
+            .map(|index| example(&format!("q{index}"), &format!("a{index} {body}")))
+            .collect();
+        let seq_len = 16;
+        let dataset =
+            build_dataset(&tokenizer, &examples, 3, seq_len).unwrap_or_else(|e| panic!("{e}"));
+        let bos = SpecialToken::Bos.id().get();
+        let train = dataset.packed.train();
+        let mut masked_out = 0usize;
+        for window in 0..train.count() {
+            let inputs = &train.x()[window * seq_len..(window + 1) * seq_len];
+            let mask = &dataset.train_mask[window * seq_len..(window + 1) * seq_len];
+            let mut seen_bos = false;
+            for index in 0..seq_len {
+                if inputs[index] == bos {
+                    seen_bos = true;
+                }
+                if !seen_bos {
+                    assert_eq!(mask[index], 0.0, "window {window} position {index}");
+                    masked_out += 1;
+                }
+            }
+        }
+        assert!(masked_out > 0, "expected fragmented windows to exist");
+        assert!(dataset.train_mask.contains(&1.0));
     }
 
     #[test]
@@ -699,7 +781,7 @@ mod tests {
         let error = build_dataset(&tokenizer, &examples, 1, 512)
             .err()
             .unwrap_or_else(|| panic!("expected rejection"));
-        assert!(error.to_string().contains("too few"), "{error}");
+        assert!(error.to_string().contains("no training windows"), "{error}");
     }
 
     #[test]
