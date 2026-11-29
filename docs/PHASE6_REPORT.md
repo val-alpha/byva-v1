@@ -206,3 +206,62 @@ curriculum change, not optimizer tuning at this scale.
 `training/bench_tools.py` in this tree carries the v2 gate flags
 (d64 + stable lr 3e-4/warmup 50 + clip 1.0) so the run is reproducible;
 the `--clip-norm` flags require the D-0028 trainer.
+## Addendum 4 — SFT packing root cause FIXED (D-0029): loss crashes below the old plateau; full gate still FAIL (1/8) at smoke scale — remaining blocker is model capacity
+
+Date: 2026-11-29. Follows Addendum 3. Decisions: D-0029 (packing fix),
+D-0028 (clipping flags, PR #9).
+
+**Root cause found and fixed (D-0029).** The recurring SFT failures were
+traced to `build_dataset` packing, not capacity or optimizer tuning: flat
+`seq_len + 1` window slicing cut examples mid-conversation, so 29.9% of
+loss-1 tokens (1661/5550, tokenizer-mirroring simulation of the 24-example
+add set) were supervised in windows without their example's `<|bos|>` —
+fragmented responses without prompt context, i.e. contradictory targets.
+A second effect: with learned absolute positions (D-0013), flat windows
+place the same conversation at varying absolute positions while inference
+always starts BOS at position 0, so the inference alignment was almost
+never supervised (teacher forcing through the Python reference measured
+P(`<|call|>`) = 0.06 at the inference prefix of a converged run).
+`build_dataset` now splits the stream at example boundaries, chunks per
+example, pads trailing windows with `<|pad|>` (weight 0.0), and masks
+loss in windows that do not start at an example boundary.
+
+**Measured effect of the fix (d64/2L gate model, base 100 steps, seed 7,
+lr 3e-4 + warmup 50 + clip 1.0 + eps 1e-5, SFT add-only 24 examples
+x repeat 8, seq 160 / budget 640):**
+
+| variant | held-out masked loss | held-out behavior |
+|---|---|---|
+| pre-fix (Addendum 2/3 era, same regime) | plateau ~1.63 | 0/8, JSON loop spam |
+| masking fix only (flat packing) | 0.83 (min @900, overfit after) | 0/8, calls never/weakly emitted |
+| masking + example-aligned packing | **0.55 (train 0.42)** | Call emitted; payload unterminated (END vs `<|endcall|>` confusion) |
+
+The loss now crashes through the old plateau and keeps improving where
+every pre-fix configuration (d32, d64, 16L, curriculum) was pinned at
+1.6-5.7. lr 1e-3 remains unstable even with eps 1e-5 + clip 1.0
+(oscillates 2.5-3.2); the stable regime is lr 3e-4. Resuming with an
+extended step target re-plans the cosine decay and kicked a converged
+run out of its minimum (0.55 -> 3.4) — recorded as an operational
+hazard: chain runs with fresh `--base` fine-tunes at lower lr instead.
+
+**Curriculum (add-only 24 -> add+multiply 48 -> built-in 66) with the
+fix, chained via `--base`:** stage 1 plateaus at held-out 0.52 (lr 1e-4
+continuation is stable but flat); stage 2 reaches 1.03 @500 then
+overfits to 1.67; stage 3 (from stage 2, lr 1e-4) sits at 2.6-2.8;
+stage 3 retried from the stage-1 checkpoint (lr 2e-4, 2000 steps) rises
+1.92 -> 3.04. Full 8-check held-out gate on the final candidates:
+**FAIL 7/8 and 1/8** (the single pass is a vacuous no-tool check whose
+"answer" is garbage text). Failure modes shifted from pre-fix (always
+empty/degenerate) to near-misses (calls emitted but unterminated, or
+zero calls).
+
+**Honest conclusion.** The packing fix is real, necessary, and
+supervision is now boundary-clean — but it is not sufficient at this
+scale: d64/2L (~76k non-embedding parameters) still cannot fit the
+66-example tool protocol to the precision greedy decoding needs
+(the historical convergent runs that generated valid calls were 4-22
+example replays reaching loss <= 0.07). The gate blocker reverts to the
+capacity diagnosis of Addendum 2, now with clean supervision: retry the
+gate on a larger gate model (e.g. 4L/d128) or simplify the task surface;
+optimizer-level tuning at this scale is exhausted. Backups are kept
+(gate not passed).

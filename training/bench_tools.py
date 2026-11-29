@@ -214,7 +214,7 @@ def main() -> int:
         "--tools", "--repeat", str(args.repeat),
         "--steps", str(args.sft_steps), "--seq-len", "160",
         "--token-budget", "640", "--lr", "3e-4", "--warmup", "50",
-        "--clip-norm", "1.0",
+        "--clip-norm", "1.0", "--eps", "1e-5",
         "--weight-decay", "0.01", "--eval-every", "50", "--log-every", "25",
         "--seed", "7", "--out", str(sft_ckpt),
     ])
