@@ -225,12 +225,37 @@ fn generate(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Converts the compact call spelling `name(a,b)` into the canonical JSON
+/// call form; `None` when the text is not a compact two-integer call.
+fn compact_call_to_json(call_text: &str) -> Option<String> {
+    let text = call_text.trim();
+    let (name, arguments) = text.split_once('(')?;
+    let arguments = arguments.strip_suffix(')')?.trim();
+    let (a, b) = arguments.split_once(',')?;
+    let name = name.trim();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let a: i64 = a.trim().parse().ok()?;
+    let b: i64 = b.trim().parse().ok()?;
+    Some(format!(
+        r#"{{"name":"{name}","arguments":{{"a":{a},"b":{b}}}}}"#
+    ))
+}
+
 /// Executes one assistant tool call against the built-in deterministic
-/// Phase 6 gate tools (D-0027): `add` and `multiply` over integer arguments.
+/// Phase 6 gate tools (D-0027): `add` and `multiply` over integer arguments,
+/// given either as the canonical JSON call or the compact `name(a,b)` form
+/// (the simplified gate surface; JSON stays accepted for compatibility).
 /// Returns the `<|result|>` payload as JSON.
 fn execute_tool_call(call_text: &str) -> Result<String, String> {
+    let canonical = match serde_json::from_str::<serde_json::Value>(call_text) {
+        Ok(_) => call_text.to_string(),
+        Err(_) => compact_call_to_json(call_text)
+            .ok_or_else(|| "call is not valid JSON or compact name(a,b)".to_string())?,
+    };
     let parsed: serde_json::Value =
-        serde_json::from_str(call_text).map_err(|_| "call is not valid JSON".to_string())?;
+        serde_json::from_str(&canonical).map_err(|_| "call is not valid JSON".to_string())?;
     let name = parsed
         .get("name")
         .and_then(serde_json::Value::as_str)
@@ -877,4 +902,49 @@ fn sft(args: &[String]) -> Result<(), String> {
     }
     println!("checkpoint: {}", out_path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tool_call_tests {
+    use super::{compact_call_to_json, execute_tool_call};
+
+    #[test]
+    fn compact_calls_convert_to_the_canonical_json_form() {
+        assert_eq!(
+            compact_call_to_json("add(2,3)").unwrap_or_default(),
+            r#"{"name":"add","arguments":{"a":2,"b":3}}"#
+        );
+        assert_eq!(
+            compact_call_to_json(" multiply( 3 , 4 ) ").unwrap_or_default(),
+            r#"{"name":"multiply","arguments":{"a":3,"b":4}}"#
+        );
+        assert!(compact_call_to_json(r#"{"name":"add","arguments":{"a":2,"b":3}}"#).is_none());
+        assert!(compact_call_to_json("add(2)").is_none());
+        assert!(compact_call_to_json("add(2,3").is_none());
+        assert!(compact_call_to_json("sub(2,3)").is_some());
+    }
+
+    #[test]
+    fn executor_accepts_both_call_spellings() {
+        assert_eq!(
+            execute_tool_call(r#"{"name":"add","arguments":{"a":2,"b":3}}"#).unwrap_or_default(),
+            r#"{"sum":5}"#
+        );
+        assert_eq!(
+            execute_tool_call("add(2,3)").unwrap_or_default(),
+            r#"{"sum":5}"#
+        );
+        assert_eq!(
+            execute_tool_call("multiply(3,4)").unwrap_or_default(),
+            r#"{"product":12}"#
+        );
+        let error = execute_tool_call("sub(2,3)")
+            .err()
+            .unwrap_or_else(|| panic!("expected rejection"));
+        assert!(error.contains("unknown tool"), "{error}");
+        let error = execute_tool_call("not a call")
+            .err()
+            .unwrap_or_else(|| panic!("expected rejection"));
+        assert!(error.contains("not valid JSON"), "{error}");
+    }
 }

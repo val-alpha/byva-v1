@@ -265,3 +265,45 @@ capacity diagnosis of Addendum 2, now with clean supervision: retry the
 gate on a larger gate model (e.g. 4L/d128) or simplify the task surface;
 optimizer-level tuning at this scale is exhausted. Backups are kept
 (gate not passed).
+
+## Addendum 5 — task-simplification experiment (compact `name(a,b)` calls): REJECTED at smoke scale; capacity confirmed as the blocker
+
+Date: 2026-11-29. The remaining hypothesis after addendum 4 was that the
+~14-token JSON call target is too long for the smoke-scale model's
+precision (held-out 0.52-0.74 means per-token accuracy ~50-60%, so a
+14-token call is emitted correctly with probability well under 1%, while
+a ~4-token compact call would survive). The compact `add(2,3)` form was
+wired end-to-end without touching the D-0027 protocol: the CLI executor
+canonicalizes it to JSON before validation (`compact_call_to_json`,
+backward compatible, 2 new unit tests), and the harness parses it with a
+JSON-first fallback (`parse_call`); the tools spec, tool loop, and trace
+format are unchanged, so `generate --tool-loop` stays in-distribution.
+
+Experiments (all from the 100-step d64/2L base, seed 7, lr 3e-4, warmup
+50, clip 1.0, eps 1e-5, 1500 steps, seq 160, budget 640):
+
+| Variant | Data | Held-out | Behavioral (held-out checks) |
+|---|---|---|---|
+| JSON add-only (addendum 4 best) | 24 add | 0.55 | call emitted, unterminated |
+| **Compact add-only** (same 24 add, call form only change) | 24 add | **0.7729** | **0/5** — wrong arguments even on in-distribution pairs (`add(9,2)` for "2 ditambah 3"), unterminated calls |
+| Compact mixed | 24 add + 8 capitals | 0.740 | 0/6 tool checks; no-tool passes vacuously (wrong/degenerate content) |
+| Compact mixed + lr 1e-4 chain | same | 0.60 | behavioral **mode collapse** — every prompt replays `add(1,8)`; chain abandoned |
+
+The decisive comparison is row 1 vs row 2: identical data and
+hyperparameters, only the call spelling changed — and the compact form
+is *worse* (0.7729 vs 0.55) and fails every behavioral check. The
+failure mode across all compact runs is replay of memorized training
+pairs (or one collapsed pair) instead of copying the prompt's digits —
+exactly the replay-not-copying limit that addendum 2's parameter
+accounting predicted for ~76k non-embedding parameters. Lower held-out
+loss does not imply better behavior (the 0.60 chain is the worst
+behaviorally), so loss alone is not a sufficient gate proxy at this
+scale.
+
+**Honest conclusion.** The task-simplification path is rejected: the
+gate blocker is model capacity, not target-sequence length, and the
+D-0027 JSON protocol stays canonical (compact form accepted for input
+robustness only, D-0030). The gate retry requires the larger gate model
+(4L/d128) with the D-0029 packing fix; optimizer-level and format-level
+levers at d64/2L are exhausted. Backups remain in place (gate not
+passed).

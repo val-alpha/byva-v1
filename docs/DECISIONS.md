@@ -412,3 +412,37 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   curriculum (add-only, then add+multiply, then the built-in 66-example
   set) remains the gate procedure, and gate numbers are recorded in
   `docs/PHASE6_REPORT.md` (addendum 4).
+## D-0030 — Compact tool-call compatibility in executor and harness; the compact-form gate simplification is rejected at smoke scale
+
+- Status: Accepted
+- Date: 2026-11-29
+- Decision: The D-0027 JSON call protocol stays canonical. Two
+  backward-compatible conveniences are added around it: the CLI executor
+  accepts a compact `name(a,b)` spelling and canonicalizes it to the JSON
+  form before validation (`compact_call_to_json`, with the trace and tool
+  results still logged in canonical JSON), and the gate harness parses the
+  same compact form with a JSON-first, regex fallback (`parse_call` in
+  `training/bench_tools.py`). The hypothesis that shortening the emitted
+  target from a ~14-token JSON call to a ~4-token compact call would let
+  the smoke-scale gate model pass was tested and REJECTED: on the
+  identical 24-example add dataset and identical training parameters the
+  compact form is worse (held-out 0.7729 vs 0.55 JSON) and fails all
+  behavioral checks (wrong arguments even on in-distribution pairs,
+  unterminated calls); a lower-lr continuation chain reached a lower loss
+  (0.60) but collapsed behaviorally (every prompt replayed one memorized
+  training call). The remaining gate blocker is model capacity (the
+  replay-not-copying failure mode of addendum 2's parameter accounting),
+  not target-sequence length.
+- Rationale: the executor and harness should tolerate the compact form so
+  smoke-scale experiments and future dataset variants can use it without
+  touching the protocol; but the empirical comparison shows the
+  simplification does not rescue a ~76k-non-embedding-parameter model, so
+  the gate retry must move to a larger gate model (e.g. 4L/d128) rather
+  than a shorter call surface; recording the negative result follows the
+  honest-recording practice of D-0026/D-0029.
+- Consequences: the gate retry plan is a 4L/d128 gate model with the
+  D-0029 packing fix and the unchanged D-0027 JSON protocol; the compact
+  form is accepted for input robustness only and must not be used as the
+  training target; any change to call canonicalization must re-run the
+  CLI unit tests and the harness; the result is recorded in
+  `docs/PHASE6_REPORT.md` (addendum 5).

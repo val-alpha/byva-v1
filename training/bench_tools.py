@@ -16,8 +16,9 @@ Gate checks (all must pass):
 - format:    every decoding stops at `<|end|>` (no max_seq_len cut), and the
              decoded text is non-empty with no special-token spellings;
 - schema:    each emitted tool call parses as
-             `{"name": ..., "arguments": {"a": int, "b": int}}` with the
-             tool name in the provided spec;
+             `{"name": ..., "arguments": {"a": int, "b": int}}` (or the
+             compact `name(a,b)` form) with the tool name in the provided
+             spec;
 - selection: arithmetic prompts call the right tool with the right
              arguments; no-tool prompts emit zero tool calls;
 - multi-step: after the environment feeds `<|result|>`, the assistant's
@@ -118,6 +119,24 @@ def parse_trace(stderr: str) -> list[tuple[str, str]]:
     return []
 
 
+def parse_call(call_text: str) -> dict | None:
+    """Parses a traced call as canonical JSON or the compact `name(a,b)` form."""
+    try:
+        return json.loads(call_text)
+    except json.JSONDecodeError:
+        pass
+    match = re.fullmatch(
+        r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)\s*",
+        call_text,
+    )
+    if match is None:
+        return None
+    return {
+        "name": match.group(1),
+        "arguments": {"a": int(match.group(2)), "b": int(match.group(3))},
+    }
+
+
 def evaluate_tool_prompt(
     weights: Path, prompt: str, tool: str, a: int, b: int, expected: str
 ) -> tuple[bool, str]:
@@ -134,10 +153,9 @@ def evaluate_tool_prompt(
     if len(trace) != 1:
         return False, f"expected exactly 1 tool call, got {len(trace)}"
     call_text, result_text = trace[0]
-    try:
-        call = json.loads(call_text)
-    except json.JSONDecodeError:
-        return False, f"tool call is not valid JSON: {call_text!r}"
+    call = parse_call(call_text)
+    if call is None:
+        return False, f"tool call is not valid JSON or name(a,b): {call_text!r}"
     if call.get("name") != tool:
         return False, f"wrong tool {call.get('name')!r}, expected {tool!r}"
     arguments = call.get("arguments")
