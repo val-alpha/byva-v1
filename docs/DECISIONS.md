@@ -316,3 +316,50 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   fixture; cross-machine bit equality is not guaranteed between SIMD paths
   and the scalar fallback (last-ulp FMA differences), so quality gates
   compare with tolerances, not bit equality.
+## D-0027 — Phase 6 tool protocol: control-token tool sections, built-in tool-behavior dataset, CLI tool loop; full held-out gate not achieved at smoke scale
+
+- Status: Accepted
+- Date: 2026-11-28
+- Decision: SFT examples gain optional tool sections rendered with the
+  existing control tokens only (no vocab change): `<|bos|>` then, when the
+  example declares tools, `<|tools|>` spec `<|/tools|>`, then `|user|>`
+  prompt `|assistant|>`; a tool-call example continues
+  `<|call|>` call `<|/call|>` `<|end|>` `<|tool|>` `<|result|>` result
+  `<|/result|>` `<|end|>` `|assistant|>` final response `<|end|>`. Loss
+  flags: the call token, call JSON, `<|/call|>`, and the closing `<|end|>`
+  are 1.0; the tools spec and the whole result section are 0.0 (the
+  environment, not the model, produces them); the final response and its
+  `<|end|>` are 1.0. The JSONL loader accepts the three optional fields,
+  requires call and result together, rejects empty payloads and any
+  special-token spelling, and folds them into `canonical_text`. The shared
+  spec is signature-style, `add(a:int,b:int); multiply(a:int,b:int)`
+  (D-0027 revision during bring-up: the earlier JSON-schema spec
+  `{"a":"int"}` sat in context next to the call JSON the model must emit,
+  and was replaced by a form deliberately unlike the call syntax).
+  The built-in tool dataset (`--tools`) is the identity corpus plus 48
+  bilingual call examples (12 add and 12 multiply pairs x Indonesian and
+  English) and 8 direct-answer capital questions that must not call a tool;
+  held-out prompts are designed so the expected echo was seen in training
+  (add(6,7) -> "13" via 8+5, multiply(3,4) -> "12" via 2x6, no-tool Spain),
+  so the gate tests copying/echo, not internal arithmetic. `byva-cli
+  generate --tool-loop` injects the spec, detects `<|call|>`, executes the
+  built-in deterministic integer executor, feeds the result section back
+  (2-round limit), and prints a `tool-trace` JSON line to stderr. The gate
+  harness `training/bench_tools.py` runs train -> sft -> convert -> held-out
+  checks (format, schema, selection, multi-step). Result at smoke scale
+  (d32/2L, 6000 steps): **FAIL 8/8, held-out 0.8188**; controlled
+  experiments attribute the failure to capacity (~22k non-embedding
+  parameters cannot memorize 66 examples and learn digit copying) plus the
+  absence of gradient clipping (d64 diverges at lr >= 5e-4 and oscillates at
+  1e-4). The gate stays open; numbers in `docs/PHASE6_REPORT.md` (addendum).
+- Rationale: reusing the existing tokens keeps the D-0013/D-0023 fixtures
+  valid; masking the environment-produced sections matches the deployment
+  loop where the runtime feeds them; the signature-style spec removes a
+  spec/call pattern conflation observed during bring-up; honest negative
+  recording follows D-0026's practice for intermediate results.
+- Consequences: any tool-protocol or mask change must re-run the 12 trainer
+  lib tests and the harness; the built-in tool dataset is authoritative for
+  the gate and held-out prompts must stay outside it; retrying the gate at
+  d64 requires gradient clipping in the trainer first (with the Python
+  parity mirror and fixture re-recording), recorded as the prerequisite;
+  the smoke-scale PASS of the identity gate is unaffected.

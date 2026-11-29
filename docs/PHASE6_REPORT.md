@@ -40,7 +40,7 @@ branch `vibe/rust-training-proposal-95b581`, D-0022/D-0025).
 
 | Phase 6 gate item | Status |
 |---|---|
-| Held-out format / schema / tool-selection / multi-step evals | NOT RUN — explicitly out of scope for this milestone; no tool-use data exists yet |
+| Held-out format / schema / tool-selection / multi-step evals | ATTEMPTED (addendum below) — tool protocol implemented end-to-end (D-0027); held-out gate NOT PASSED at smoke scale |
 | Identity recall (smoke-scale, recorded user scoping) | PASSED — see below |
 
 Identity-recall gate (smoke-scale, 2026-11-28, 5-core Xeon 6985P-C, release
@@ -79,3 +79,58 @@ JSONL round trip.
 ## Decision record
 
 See D-0025 in `docs/DECISIONS.md`.
+
+## Addendum — full gate attempt: tool behavior (held-out), NOT PASSED at smoke scale
+
+Date: 2026-11-28. The Phase 6 full-scope gate item ("held-out format,
+schema, tool-selection, and multi-step evaluations") was implemented
+end-to-end as D-0027: optional tool sections on `SftExample`, the built-in
+bilingual tool-behavior dataset (48 call examples over `add`/`multiply`
+plus 8 direct answers and the identity corpus), the CLI tool loop with a
+deterministic built-in executor (`sft --tools`, `generate --tool-loop`),
+and the gate harness `training/bench_tools.py`
+(train → sft → convert → held-out evaluation).
+
+Gate run (d32/2L/2H/ffn64/vocab 32768/seq 160, token budget 640, repeat 8,
+6000 SFT steps, AdamW lr 1e-3): **FAIL, 8 of 8 held-out checks**. Held-out
+loss 0.8188 (identity-gate comparison: 0.0644). Every arithmetic prompt
+emitted a malformed call (the decode collapses into `{"a":{"a":...`);
+tool selection leaked into non-tool prompts; identity recall diluted.
+
+Controlled experiments isolating the cause:
+
+- d32/2L plateaus at held-out ~0.83-0.85 under every variation tried:
+  lr 1e-3 and 3e-3, staged decay (3e-3 → 1e-3 → 3e-4), a signature-style
+  spec decoupled from the call JSON, chained identity→tools SFT, and a
+  longer base pretraining (1500 steps on the small corpus — degenerate).
+- Parameter accounting explains the plateau: d32/2L has ~22k non-embedding
+  parameters (1.05M of 1.07M total is the tied embedding table) — too small
+  to both memorize the 66-example dataset and learn digit copying into the
+  call JSON. The earlier 22-example run that converged (0.0652) memorized
+  only 4 distinct calls, which is exactly the replay behavior that failed
+  generalization.
+- d64/2L (~76k non-embedding parameters) learns 3-5x faster (held-out 0.76
+  at step 300 vs 1.02 for d32) but diverges without gradient clipping:
+  loss spikes then collapse at lr 3e-3, 1e-3, and 5e-4; at 1e-4 it descends
+  monotonically to 1.10 by step 4000 and then oscillates upward
+  (train-loss spike 3.43). The trainer has no gradient clipping.
+
+Conclusion: the gate is **not achieved at smoke scale** for a structural
+reason (capacity plus missing gradient clipping), not for protocol reasons.
+Gradient clipping in the trainer (with the Python parity mirror and
+fixture re-recording) is the recorded prerequisite for retrying the gate at
+d64; the protocol, dataset, executor, and harness from D-0027 are complete
+and tested (12 trainer lib tests) and unchanged by that retry.
+
+## Full-gate-attempt verification
+
+`cargo fmt --all -- --check`, `cargo check --workspace --all-targets`,
+`cargo clippy --workspace --all-targets -- -D warnings`,
+`cargo test --workspace --all-targets` (29 test binaries, 0 failures,
+including the 3 new tool-behavior tests), `cargo doc --workspace
+--no-deps`, `python3 -m unittest discover -s training/tests` — all clean
+on this addendum's tree.
+
+## Addendum decision record
+
+See D-0027 in `docs/DECISIONS.md`.
