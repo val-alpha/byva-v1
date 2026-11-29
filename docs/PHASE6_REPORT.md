@@ -135,6 +135,34 @@ on this addendum's tree.
 
 See D-0027 in `docs/DECISIONS.md`.
 
+## Addendum 3 — depth-first gate attempt (d64/16L): FAIL, points at the SFT task, not raw capacity
+
+Date: 2026-11-29. Addendum 2's capacity hypothesis was tested with a
+deeper gate model: d64/**16L**/4H/ffn128 (~533k non-embedding parameters,
+7x the 2L gate) — a depth-first design nod to current frontier practice
+(e.g. Thinking Machines' Inkling: a 66-layer MoE; its repeated-layer
+Inkling 2 Mini is noted as a future idea at our scale).
+
+Run (stable regime from Addendum 2: base 4000 steps lr 3e-4 + warmup 50 +
+clip 1.0 — pretraining converges cleanly; SFT 6000 steps lr 3e-4 +
+warmup 50 + clip 1.0, seed 7): **FAIL, 7 of 8 checks** (one no-tool check
+passed vacuously on degenerate output). SFT masked loss ended at 5.68 /
+held-out 5.90 — **worse** than the 2L attempt (3.66) — and generations
+degenerate into `:.` punctuation spam; arithmetic prompts emit
+unterminated tool calls.
+
+Interpretation: depth alone at d64 width does not fix tool-behavior SFT.
+The SFT task fails to converge at both 2L and 16L under the stable
+regime, while converging runs exist: the identity gate (d32/2L, seq 64,
+lr 1e-3, repeat 32, 1000 steps → held-out 0.0644) and an early 22-example
+tool run (0.0652). The next lever is the SFT task/schedule/dataset
+composition — curriculum over the 66 examples (few call templates first,
+then widen), shorter sequences, and/or a higher SFT lr on a healthy base
+— not more layers at this width.
+
+`training/bench_tools.py` carries the 16L gate flags for reproducibility;
+`--clip-norm` requires the D-0028 trainer.
+
 ## Addendum 2 — d64 gate retry with D-0028 clipping: FAIL, root cause revised
 
 Date: 2026-11-29. After the opt-in global-norm gradient clipping landed

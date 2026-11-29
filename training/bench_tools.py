@@ -23,7 +23,7 @@ Gate checks (all must pass):
 - multi-step: after the environment feeds `<|result|>`, the assistant's
              final answer restates the computed number.
 
-This is a smoke-scale check (d64/2L gate model, D-0028 clipping flags); a
+This is a smoke-scale check (d64/16L gate model, D-0028 clipping flags); a
 failure here blocks the Phase 6 gate, and a pass here does not claim
 full-scale tool quality. The `--clip-norm` flags require the D-0028
 trainer (opt-in gradient clipping).
@@ -52,7 +52,7 @@ from parity_rust_ne2410 import synthetic_corpus  # noqa: E402
 TOKENIZER = REPO_ROOT / "artifacts" / "tokenizer" / "byva-tokenizer-v1.json"
 
 BASE_FLAGS = [
-    "--d-model", "64", "--layers", "2", "--heads", "4", "--ffn", "128",
+    "--d-model", "64", "--layers", "16", "--heads", "4", "--ffn", "128",
     "--vocab", "32768", "--seq-len", "160",
     "--token-budget", "640", "--clip-norm", "1.0",
     "--lr", "3e-4", "--warmup", "50", "--floor-ratio", "1.0",
