@@ -184,6 +184,20 @@ fn clip_norm_must_be_positive_when_set() {
 }
 
 #[test]
+fn eps_must_be_positive() {
+    let data = packed();
+    let mut cfg = config(OptimizerKind::AdamW, 6);
+    cfg.eps = 0.0;
+    let error = Trainer::new(cfg, data.train().clone(), data.val().clone())
+        .err()
+        .unwrap_or_else(|| panic!("expected rejection"));
+    assert!(
+        error.to_string().contains("eps must be positive"),
+        "{error}"
+    );
+}
+
+#[test]
 fn clip_norm_keeps_the_toy_task_descending() {
     let tokens = repeating_tokens(600, &[5, 9, 13, 21, 34, 2, 40, 55, 7]);
     let data = pack(&tokens, 8).unwrap_or_else(|e| panic!("{e}"));

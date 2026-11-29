@@ -261,6 +261,9 @@ impl TrainConfig {
                 )));
             }
         }
+        if self.eps <= 0.0 {
+            return Err(invalid(format!("eps must be positive, found {}", self.eps)));
+        }
         if let Some(target) = self.mixture_target_id {
             if !(0.0 < target && target < 1.0) {
                 return Err(invalid(format!(
