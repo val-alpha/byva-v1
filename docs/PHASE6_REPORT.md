@@ -134,3 +134,47 @@ on this addendum's tree.
 ## Addendum decision record
 
 See D-0027 in `docs/DECISIONS.md`.
+
+## Addendum 2 — d64 gate retry with D-0028 clipping: FAIL, root cause revised
+
+Date: 2026-11-29. After the opt-in global-norm gradient clipping landed
+(D-0028, `--clip-norm`), the d64/2L/4H/ffn128 gate was retried
+(base 4000 steps + SFT 6000 steps, clip 1.0, SFT lr 3e-3 + warmup 50):
+**FAIL, 6 of 8 checks** — the model degenerated into repeated `'bbbb...'`
+spam. Checkpoint loss history: eval 1.41 at step 100 (good) then monotone
+divergence from step 150 (1.89 → 4.67 → ~6-7).
+
+Root-cause revision (controlled pretraining runs, d64/2L, no SFT mask,
+600 steps each, seed 1):
+
+- lr 1e-3, warmup 0, no clip: collapse — train loss 0.43 at step 300 then
+  3.11/4.13; held-out 4.82. Same failure with **no SFT involved**, so the
+  instability is in the base training regime, not in tool-SFT masking.
+- lr 1e-3, warmup 50: still unstable — spike 0.29 → 3.24 at step 500.
+- lr 3e-4, warmup 50: **stable** — monotone 7.01 → 0.76, held-out 3.16.
+- Key fact: global-norm clipping is ~inert under AdamW. AdamW is
+  invariant to a global gradient rescale (m and v rescale together, only
+  eps breaks exactness), so `--clip-norm` cannot fix a too-high lr. The
+  earlier "diverges without gradient clipping" reading in Addendum 1 is
+  superseded: the real knob is the learning rate, not gradient magnitude.
+
+Gate retry v2 with the stable regime (d64/2L/4H/ffn128, base 4000 steps
+lr 3e-4 + warmup 50 + clip 1.0; SFT 6000 steps lr 3e-4 + warmup 50 +
+clip 1.0, seed 7): **FAIL, 8 of 8 checks, all with empty generated
+answers**. SFT masked loss plateaus at ~3.75-4.07 (train 3.658, held-out
+4.020 at step 6000). A direct 1000-step SFT diagnostic at the same lr
+shows a noisy descent (spike to 12.2 at step 300) that plateaus at
+~3.75 from step ~650 instead of converging.
+
+Conclusion (updated): with training stabilized, the remaining blocker is
+the structural capacity wall already seen at d32 — a 2-layer smoke-scale
+model (~76k non-embedding parameters at d64) cannot fit the 66-example
+tool-behavior protocol well enough to pass held-out behavioral checks.
+Clipping (D-0028) stays in the trainer as a safety measure, but the
+retry prerequisite in Addendum 1 is superseded: the next gate attempt
+needs a larger gate model (more layers/width, e.g. 4L at d128) or a
+curriculum change, not optimizer tuning at this scale.
+
+`training/bench_tools.py` in this tree carries the v2 gate flags
+(d64 + stable lr 3e-4/warmup 50 + clip 1.0) so the run is reproducible;
+the `--clip-norm` flags require the D-0028 trainer.

@@ -23,8 +23,10 @@ Gate checks (all must pass):
 - multi-step: after the environment feeds `<|result|>`, the assistant's
              final answer restates the computed number.
 
-This is a smoke-scale check (d32/2L gate model); a failure here blocks the
-Phase 6 gate, and a pass here does not claim full-scale tool quality.
+This is a smoke-scale check (d64/2L gate model, D-0028 clipping flags); a
+failure here blocks the Phase 6 gate, and a pass here does not claim
+full-scale tool quality. The `--clip-norm` flags require the D-0028
+trainer (opt-in gradient clipping).
 
 Usage (from the repository root):
 
@@ -50,10 +52,10 @@ from parity_rust_ne2410 import synthetic_corpus  # noqa: E402
 TOKENIZER = REPO_ROOT / "artifacts" / "tokenizer" / "byva-tokenizer-v1.json"
 
 BASE_FLAGS = [
-    "--d-model", "32", "--layers", "2", "--heads", "2", "--ffn", "64",
+    "--d-model", "64", "--layers", "2", "--heads", "4", "--ffn", "128",
     "--vocab", "32768", "--seq-len", "160",
-    "--token-budget", "640",
-    "--lr", "1e-3", "--warmup", "0", "--floor-ratio", "1.0",
+    "--token-budget", "640", "--clip-norm", "1.0",
+    "--lr", "3e-4", "--warmup", "50", "--floor-ratio", "1.0",
     "--weight-decay", "0.01", "--eval-every", "5", "--log-every", "5",
     "--seed", "1",
 ]
@@ -211,7 +213,8 @@ def main() -> int:
         "sft", "--base", str(base_ckpt), "--tokenizer", str(TOKENIZER),
         "--tools", "--repeat", str(args.repeat),
         "--steps", str(args.sft_steps), "--seq-len", "160",
-        "--token-budget", "640", "--lr", "1e-3",
+        "--token-budget", "640", "--lr", "3e-4", "--warmup", "50",
+        "--clip-norm", "1.0",
         "--weight-decay", "0.01", "--eval-every", "50", "--log-every", "25",
         "--seed", "7", "--out", str(sft_ckpt),
     ])
