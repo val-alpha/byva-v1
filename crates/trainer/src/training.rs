@@ -20,6 +20,21 @@ enum Optimizer {
     SignTrust(SignTrust),
 }
 
+/// Scales `grads` to global L2 norm `threshold` when the current norm
+/// exceeds it (no-op at or below the threshold and on zero gradients).
+/// The norm accumulates in f64 in a fixed order so the clip is
+/// deterministic and resume-exact.
+fn clip_gradients(grads: &mut [f32], threshold: f32) {
+    let sum_squares: f64 = grads.iter().map(|g| (*g as f64) * (*g as f64)).sum();
+    let norm = sum_squares.sqrt();
+    if norm > threshold as f64 {
+        let scale = (threshold as f64 / norm) as f32;
+        for grad in grads.iter_mut() {
+            *grad *= scale;
+        }
+    }
+}
+
 impl Optimizer {
     fn set_learning_rate(&mut self, lr: f64) -> Result<(), TrainerError> {
         match self {
@@ -745,6 +760,9 @@ impl Trainer {
             .unwrap_or(1.0);
         let next_step = self.step + 1;
         if supervised > 0.0 {
+            if let Some(clip_norm) = self.config.clip_norm {
+                clip_gradients(&mut grads, clip_norm as f32);
+            }
             let lr = self.config.learning_rate_at(next_step);
             self.optimizer.set_learning_rate(lr)?;
             self.optimizer
@@ -1001,5 +1019,37 @@ impl Trainer {
     /// Tokens consumed per step (K4: constant).
     pub fn tokens_per_step(&self) -> usize {
         self.batch_size * self.config.model.seq_len
+    }
+}
+
+#[cfg(test)]
+mod clip_tests {
+    use super::clip_gradients;
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() <= 1e-6 * a.abs().max(1.0)
+    }
+
+    #[test]
+    fn clip_below_threshold_is_a_no_op() {
+        let mut grads = vec![0.3, -0.4, 0.5];
+        let before = grads.clone();
+        clip_gradients(&mut grads, 1.0);
+        assert!(grads.iter().zip(&before).all(|(a, b)| close(*a, *b)));
+    }
+
+    #[test]
+    fn clip_above_threshold_scales_to_the_threshold_norm() {
+        let mut grads = vec![3.0, 4.0];
+        clip_gradients(&mut grads, 1.0);
+        assert!(close(grads[0], 0.6));
+        assert!(close(grads[1], 0.8));
+    }
+
+    #[test]
+    fn clip_zero_gradients_is_a_no_op() {
+        let mut grads = vec![0.0; 4];
+        clip_gradients(&mut grads, 1.0);
+        assert!(grads.iter().all(|g| *g == 0.0));
     }
 }

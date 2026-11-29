@@ -145,6 +145,10 @@ pub struct TrainConfig {
     /// K5 adaptation band around the target share.
     #[serde(default = "default_mixture_band")]
     pub mixture_band: f64,
+    /// Global-norm gradient clipping threshold; `None` disables clipping
+    /// (the default keeps every pre-existing run bit-identical).
+    #[serde(default)]
+    pub clip_norm: Option<f64>,
 }
 
 fn default_learning_rate() -> f64 {
@@ -248,6 +252,14 @@ impl TrainConfig {
         }
         if self.eval_rows == 0 {
             return Err(invalid("eval_rows must be positive".to_string()));
+        }
+        if let Some(clip_norm) = self.clip_norm {
+            if clip_norm <= 0.0 {
+                return Err(invalid(format!(
+                    "clip_norm must be positive when set, found {}",
+                    clip_norm
+                )));
+            }
         }
         if let Some(target) = self.mixture_target_id {
             if !(0.0 < target && target < 1.0) {

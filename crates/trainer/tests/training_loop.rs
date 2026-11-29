@@ -168,3 +168,65 @@ fn learning_rate_schedule_warms_up_then_decays_to_floor() {
             < 1e-9
     );
 }
+
+#[test]
+fn clip_norm_must_be_positive_when_set() {
+    let data = packed();
+    let mut cfg = config(OptimizerKind::AdamW, 6);
+    cfg.clip_norm = Some(0.0);
+    let error = Trainer::new(cfg, data.train().clone(), data.val().clone())
+        .err()
+        .unwrap_or_else(|| panic!("expected rejection"));
+    assert!(
+        error.to_string().contains("clip_norm must be positive"),
+        "{error}"
+    );
+}
+
+#[test]
+fn clip_norm_keeps_the_toy_task_descending() {
+    let tokens = repeating_tokens(600, &[5, 9, 13, 21, 34, 2, 40, 55, 7]);
+    let data = pack(&tokens, 8).unwrap_or_else(|e| panic!("{e}"));
+    let mut cfg = config(OptimizerKind::AdamW, 60);
+    cfg.clip_norm = Some(0.5);
+    let mut trainer = Trainer::new(cfg, data.train().clone(), data.val().clone())
+        .unwrap_or_else(|e| panic!("{e}"));
+    trainer.run().unwrap_or_else(|e| panic!("{e}"));
+    let losses = trainer.loss_history();
+    let first = losses[0];
+    let last = *losses
+        .last()
+        .unwrap_or_else(|| panic!("empty loss history"));
+    assert!(
+        last < first,
+        "clipped run did not reduce the toy loss: first {first}, last {last}"
+    );
+}
+
+#[test]
+fn clip_norm_changes_the_run_when_it_binds() {
+    let tokens = repeating_tokens(600, &[5, 9, 13, 21, 34, 2, 40, 55, 7]);
+    let data = pack(&tokens, 8).unwrap_or_else(|e| panic!("{e}"));
+    let unclipped = {
+        let mut trainer = Trainer::new(
+            config(OptimizerKind::AdamW, 8),
+            data.train().clone(),
+            data.val().clone(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        trainer.run().unwrap_or_else(|e| panic!("{e}"));
+        trainer.loss_history().to_vec()
+    };
+    let clipped = {
+        let mut cfg = config(OptimizerKind::AdamW, 8);
+        cfg.clip_norm = Some(1e-6);
+        let mut trainer = Trainer::new(cfg, data.train().clone(), data.val().clone())
+            .unwrap_or_else(|e| panic!("{e}"));
+        trainer.run().unwrap_or_else(|e| panic!("{e}"));
+        trainer.loss_history().to_vec()
+    };
+    assert_ne!(
+        unclipped, clipped,
+        "a binding clip threshold must change the loss history"
+    );
+}

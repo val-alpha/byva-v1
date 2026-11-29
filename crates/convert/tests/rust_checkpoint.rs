@@ -42,6 +42,7 @@ fn config() -> TrainConfig {
         eval_rows: 2,
         mixture_target_id: None,
         mixture_band: 0.1,
+        clip_norm: None,
     }
 }
 
