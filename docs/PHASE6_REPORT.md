@@ -307,3 +307,45 @@ robustness only, D-0030). The gate retry requires the larger gate model
 (4L/d128) with the D-0029 packing fix; optimizer-level and format-level
 levers at d64/2L are exhausted. Backups remain in place (gate not
 passed).
+
+## Addendum 6 — 4L/d128 gate retry: best full-set loss yet (held-out 0.44), still FAIL 0/8; long-schedule divergence found
+
+Date: 2026-11-29. The D-0030 retry plan was executed: gate model d128/4L
+(4H, ffn 256, ~524k non-embedding parameters, 4.74M total), 100-step
+underfit base (the D-0029 recipe), SFT on the built-in 66-example
+tool-behavior dataset (`--tools`, repeat 8, 528 windows), lr 3e-4,
+warmup 50, clip 1.0, eps 1e-5, seed 7, seq 160, budget 640.
+
+- A 6000-step schedule reached held-out 0.4482 @750 (train 0.46) — the
+  best full-dataset numbers recorded at any smoke scale — then
+  **diverged from both ends**: train 0.44 -> 0.74 -> 5.89 by step 1500
+  and held-out up to 1.03+. Divergence struck mid-schedule at lr ≈ 2.7e-4
+  despite clip 1.0 + eps 1e-5. New operational hazard: at this size the
+  stable-SFT regime is schedule-bounded — a cosine tail that reaches the
+  floor before ~step 1200 stays clean.
+- A fresh 1000-step schedule (same flags, own cosine tail) completed
+  cleanly: **held-out 0.4410, train 0.4134** (still monotone down at the
+  end: 0.471 -> 0.453 -> 0.441).
+- Held-out gate on the converted weights: **FAIL 0/8** — malformed calls
+  (`call has no string name`), wrong tool selection (multiply for "6 plus
+  7"), replayed arguments (add(2,3) for "3 times 4"), degenerate no-tool
+  answers (`":"` spam ending in a JSON fragment), identity reduced to
+  `byv`-letter spam. Failure modes remain near-misses at the emission
+  level plus replay instead of digit copying.
+
+**Interpretation.** The capacity ladder is confirmed monotonically:
+2L/d32 (plateau 0.83) < 2L/d64 (0.52 on the add subset) < 4L/d128 (0.44
+on the full set), but all remain 6-7x above the <= 0.07 replay precision
+greedy decoding needs, and generalization to held-out prompts does not
+emerge. A remaining untested confound was base quality: every SFT in this series
+starts from a 100-step base whose language-modeling loss is still ~4.3
+(near-random statistics). The isolation experiment settles it: a 500-step
+gate-model base on the 40-document synthetic corpus overfits its base
+data (train 0.0738, held-out 2.7965) and its SFT lands WORSE than the
+100-step base (held-out 0.4985 vs 0.4410, gate FAIL 0/8 with heavier
+degeneration — zero calls, letter/JSON-fragment spam), reproducing the
+D-0029 overfit-base finding at the new scale. The synthetic base corpus
+itself (40 documents) is the real ceiling: no base in between underfit
+and overfit exists at this corpus size, so smoke-scale gate attempts are
+closed — a real tool-behavior gate requires a real pretrained base
+(the deferred larger-corpus pretraining), not another smoke variant.
