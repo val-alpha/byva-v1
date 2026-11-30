@@ -222,7 +222,9 @@ Gate results (D-0022/K6, honest record):
   (SSE2-baseline auto-vectorization) measures ~42 G MAC/s aggregate vs
   PyTorch's AVX-512 MKL dispatch. Recorded for D-0022 revision 1: options are
   explicit SIMD/intrinsics or a GPU backend (candidate R7 work), a revised
-  gate definition, or a D-0008 documented exception.
+  gate definition, or a D-0008 documented exception. Direction decided in
+  D-0022 Revision 2 (2026-11-28): explicit SIMD/intrinsics, validated by the
+  Phase 7 runtime harness (widening SIMD gave 4.3x decode on this machine).
 - **SignTrust gate FAIL at TINY**: held-out loss at 40 steps, equal wall-clock
   (AdamW lr 1e-3 wd 1e-2: 4.4478; SignTrust evals worsen monotonically after
   step 10 on this synthetic corpus): lr 2.5e-4 (0.25x) -> 4.8041, 5e-4 (0.5x)
