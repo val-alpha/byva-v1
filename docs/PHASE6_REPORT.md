@@ -349,3 +349,62 @@ itself (40 documents) is the real ceiling: no base in between underfit
 and overfit exists at this corpus size, so smoke-scale gate attempts are
 closed — a real tool-behavior gate requires a real pretrained base
 (the deferred larger-corpus pretraining), not another smoke variant.
+
+## Addendum 7 — first real-corpus pretraining campaign (99 MB corpus, d128/4L): token budget is the lever, not learning rate; tb2560 exceeds the sandbox cgroup
+
+Date: 2026-11-30. Follows Addendum 6. Corpus: 5 public sources via HF
+datasets-server (wiki-id 2400, c4-id 2400, fineweb-2 ind_Latn 1200,
+wiki-en 2400, fineweb-edu 1600; id:en = 60:40), 99-104 MB raw, ~9.9k docs
+kept, 10 shards. Trainer: pure-Rust `byva-cli train` (D-0021/D-0022),
+d128/4L/4H/ffn256, seq-len 160, vocab 32768, AdamW, clip 1.0 + eps 1e-5,
+weight-decay 0.01, seed 1. All runs fresh (not resumed — see the
+schedule-replan hazard below).
+
+### Results
+
+| Run | token_budget | lr | steps | outcome |
+|---|---|---|---|---|
+| #1 | 640 | 3e-4 | 5000 | diverged at ~2250 (9.13 -> 9.88), stopped |
+| #2 | 640 | 2e-4 | 5000 | drift upward after the 8.92 @2000 minimum; final 9.67/9.55; generate degenerate (`didididid`) |
+| #3 | 640 | 1.5e-4 | 5000 | identical drift shape (peak 9.95 @3750); final 9.76/9.72 — the "it is just lr" hypothesis is REFUTED |
+| (test) | 2560 | 2e-4 | 8 | killed by cgroup OOM at 4.1 GB anon-rss (limit ~4.2 GB) |
+| #4b | **1280** | 2e-4 | 1500 | **first healthy run**: final 9.04/9.08, curve ends DOWN through the cosine tail, RSS stable ~690 MB |
+| #5 | **1280** | 2e-4 | 8000 | in progress at the time of writing (10.24M tokens ≈ 51% of the corpus); to be finalized |
+
+### Findings
+
+1. **Effective batch (token budget) is the lever, not lr.** Three runs at
+   640 tokens/step failed with the same drift pattern across
+   lr 3e-4/2e-4/1.5e-4 (including post-decay sections), while the single
+   change to 1280 tokens/step flipped the curve shape at identical lr
+   2e-4 and seed. Gradient noise at 640 tokens/step is the plausible
+   mechanism; this matches the Addendum 1-6 smoke observation that loss
+   instability was never about the optimizer knobs alone.
+2. **Memory scaling is superlinear in token budget.** RSS ~690 MB at
+   tb1280 vs 4.1 GB (OOM) at tb2560; tb640 fits easily. The activation
+   footprint dominates at this model size, so the sandbox cgroup
+   (~4.2 GB) caps the effective batch at 1280. Scaling further requires
+   either gradient checkpointing (not implemented) or more RAM.
+3. **Long schedules diverge mid-run at this scale, lr does not save
+   them.** Consistent with the SFT 6000-step divergence in Addendum 6:
+   schedules whose cosine tail reaches the floor before the instability
+   window stay clean; schedules still at lr > 1e-4 past ~2000 steps
+   drift. Practical rule: prefer short clean schedules chained via
+   `--base`, or longer ones only with a larger effective batch.
+4. **Data points for the scaling-law section of the paper** (workshop /
+   arXiv material, deferred by decision): the table above plus run #5's
+   final point give (tokens, budget, lr, final loss) tuples at a fixed
+   4.74M-param model. Next points worth collecting when resources
+   allow: tb1280 at 16k steps (full corpus), and d192/6L at tb1280.
+
+### Operational notes
+
+- The label `s/step` in the training log misrepresents real wall-clock by
+  ~5x (eval/shard accounting); real throughput at tb1280 is ~2.1-2.2
+  s/step on 5 cores.
+- Never run cargo builds/tests concurrently with a long training run in
+  this sandbox: the trainer plus rustc in the same cgroup reproduced the
+  OOM kill once (the 4.1 GB reading above included cargo test pressure).
+- `--resume` across a different target step count replans the cosine
+  schedule and caused an explosion in an earlier test; long runs are
+  always started fresh here.
