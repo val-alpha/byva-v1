@@ -369,7 +369,7 @@ schedule-replan hazard below).
 | #3 | 640 | 1.5e-4 | 5000 | identical drift shape (peak 9.95 @3750); final 9.76/9.72 — the "it is just lr" hypothesis is REFUTED |
 | (test) | 2560 | 2e-4 | 8 | killed by cgroup OOM at 4.1 GB anon-rss (limit ~4.2 GB) |
 | #4b | **1280** | 2e-4 | 1500 | **first healthy run**: final 9.04/9.08, curve ends DOWN through the cosine tail, RSS stable ~690 MB |
-| #5 | **1280** | 2e-4 | 8000 | in progress at the time of writing (10.24M tokens ≈ 51% of the corpus); to be finalized |
+| #5 | **1280** | 2e-4 | 8000 | **best base**: final train 8.6776 / held-out 8.6344 (10.24M tokens ≈ 51% of corpus); oscillates 8.36-8.78 with no sustained drift |
 
 ### Findings
 
@@ -408,3 +408,22 @@ schedule-replan hazard below).
 - `--resume` across a different target step count replans the cosine
   schedule and caused an explosion in an earlier test; long runs are
   always started fresh here.
+
+### Run #5 follow-up: SFT on top of the real pretrained base (BYVA-owned dataset)
+- Base: run #5 checkpoint (held-out 8.6344). SFT: `--sft-data` with the
+  BYVA-owned generated dataset (548 examples, PR #10), repeat 4, 1000
+  steps, tb1280, lr 3e-4, seed 7.
+- Loss: final train **3.6754 / held-out 3.5522** — the "SFT outcome
+  follows base loss" pattern holds again: base 9.0 -> SFT 6.21 (earlier
+  attempt); base 8.63 -> SFT 3.55. Monotone in base quality, but still
+  far from the ~0.44 the synthetic-base chain reaches.
+- Gate 8 check on the converted weights: **2/8 PASS, both vacuous**
+  (no-tool prompts pass only because no call is emitted; the text is
+  degenerate `yis/adalah`-spam). Zero tool calls emitted across all tool
+  prompts; identity attribution missing. Effective behavior **0/8**.
+- Interpretation: at base held-out ~8.6, SFT learns the response
+  statistics (loss 3.55) but not yet the precise emission protocol
+  (exact JSON + argument copying) that greedy decode requires. The base
+  is still undertrained — the next lever is more pretraining tokens
+  (full corpus at 16k+ steps) and/or capacity (d192/6L), per Addendum 7
+  findings.
