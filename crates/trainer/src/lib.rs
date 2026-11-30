@@ -27,7 +27,7 @@ pub use error::TrainerError;
 pub use model::{ParamLayout, ParamSpec, build_layout, explain_step, forward, init_params};
 pub use rng::SplitMix64;
 pub use sft::{
-    SftDataset, SftExample, build_dataset, canonical_text, identity_examples, load_examples,
-    render_stream,
+    SftDataset, SftExample, TOOLS_SPEC, build_dataset, canonical_text, identity_examples,
+    load_examples, render_stream, tool_behavior_examples,
 };
 pub use training::Trainer;

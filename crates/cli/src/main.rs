@@ -33,13 +33,13 @@ fn run(args: &[String]) -> Result<(), String> {
 
 const fn usage() -> &'static str {
     "usage: byva-cli generate --weights <byva-weights-v1 file> --tokenizer <artifact.json> \
---prompt <text> [--max-new <count>] [--chat] [--precision fp32|int8]\n       byva-cli convert --checkpoint <training checkpoint> --out <byva-weights-v1 file>\n       byva-cli train --shards <dir with manifest.json> --tokenizer <artifact.json> --out <checkpoint> \
+--prompt <text> [--max-new <count>] [--chat] [--precision fp32|int8] [--tool-loop]\n       byva-cli convert --checkpoint <training checkpoint> --out <byva-weights-v1 file>\n       byva-cli train --shards <dir with manifest.json> --tokenizer <artifact.json> --out <checkpoint> \\
 [--resume] [--steps <count>] [--optimizer adamw|signtrust] [--token-budget <tokens>] \
 [--seq-len <n>] [--d-model <n>] [--layers <n>] [--heads <n>] [--ffn <n>] [--vocab <n>] \
 [--seed <n>] [--lr <f64>] [--warmup <steps>] [--eval-every <steps>] [--log-every <steps>] \
 [--floor-ratio <f64>] [--weight-decay <f64>] [--save-init <checkpoint>] [--explain-step] \
 [--lang-share-id <f64>] [--lang-band <f64>]\n       byva-cli sft --base <rust checkpoint> --tokenizer <artifact.json> --out <checkpoint> \
-(--sft-data <jsonl> | --identity) [--repeat <count>] [--resume] [--steps <count>] [--lr <f64>] \
+(--sft-data <jsonl> | --identity | --tools) [--repeat <count>] [--resume] [--steps <count>] [--lr <f64>] \
 [--seq-len <n>] [--token-budget <tokens>] [--seed <n>] [--weight-decay <f64>] \
 [--eval-every <steps>] [--log-every <steps>]"
 }
@@ -57,6 +57,7 @@ fn generate(args: &[String]) -> Result<(), String> {
     let mut prompt: Option<String> = None;
     let mut max_new_tokens: u32 = 64;
     let mut chat = false;
+    let mut tool_loop = false;
     let mut precision = byva_runtime::Precision::Fp32;
 
     let mut index = 0;
@@ -70,6 +71,9 @@ fn generate(args: &[String]) -> Result<(), String> {
             }
             "--chat" => {
                 chat = true;
+            }
+            "--tool-loop" => {
+                tool_loop = true;
             }
             "--precision" => match value_at(args, "--precision", &mut index)?.as_str() {
                 "fp32" => precision = byva_runtime::Precision::Fp32,
@@ -100,6 +104,11 @@ fn generate(args: &[String]) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
 
     let mut tokens = vec![SpecialToken::Bos.id()];
+    if tool_loop {
+        tokens.push(SpecialToken::Tools.id());
+        tokens.extend(tokenizer.encode_content(byva_trainer::TOOLS_SPEC));
+        tokens.push(SpecialToken::EndTools.id());
+    }
     if chat {
         tokens.push(SpecialToken::User.id());
         tokens.extend(tokenizer.encode_content(&prompt));
@@ -117,18 +126,96 @@ fn generate(args: &[String]) -> Result<(), String> {
     }
 
     let mut generated = Vec::new();
-    for _ in 0..max_new_tokens {
+    let mut trace_calls: Vec<String> = Vec::new();
+    let mut tool_rounds = 0u32;
+    let mut stopped_at_limit = false;
+    let mut index = 0u32;
+    while index < max_new_tokens {
+        index += 1;
         let next = TokenId(session.greedy_token());
         if next == end_id {
             break;
         }
-        if session.step(next.get()).is_err() {
-            eprintln!("note: stopped at max_seq_len");
-            break;
+        if tool_loop && next == SpecialToken::Call.id() {
+            if session.step(next.get()).is_err() {
+                stopped_at_limit = true;
+                break;
+            }
+            let mut call_payload: Vec<TokenId> = Vec::new();
+            let mut closed = false;
+            while index < max_new_tokens {
+                index += 1;
+                let token = TokenId(session.greedy_token());
+                if token == SpecialToken::EndCall.id() {
+                    closed = true;
+                    break;
+                }
+                if SpecialToken::from_id(token).is_some() {
+                    break;
+                }
+                call_payload.push(token);
+                if session.step(token.get()).is_err() {
+                    stopped_at_limit = true;
+                    break;
+                }
+            }
+            let call_text = tokenizer
+                .decode_content(&call_payload)
+                .map_err(|error| error.to_string())?;
+            let Some(result) = closed.then(|| execute_tool_call(&call_text)) else {
+                eprintln!("note: unterminated tool call; stopping");
+                break;
+            };
+            match result {
+                Ok(result_json) => {
+                    trace_calls.push(format!("{call_text} -> {result_json}"));
+                    let mut feed = vec![
+                        SpecialToken::EndCall.id(),
+                        SpecialToken::End.id(),
+                        SpecialToken::Tool.id(),
+                        SpecialToken::Result.id(),
+                    ];
+                    feed.extend(tokenizer.encode_content(&result_json));
+                    feed.extend([
+                        SpecialToken::EndResult.id(),
+                        SpecialToken::End.id(),
+                        SpecialToken::Assistant.id(),
+                    ]);
+                    for token in feed {
+                        if session.step(token.get()).is_err() {
+                            stopped_at_limit = true;
+                            break;
+                        }
+                    }
+                    tool_rounds += 1;
+                    if tool_rounds >= 2 {
+                        eprintln!("note: tool round limit reached");
+                        break;
+                    }
+                    continue;
+                }
+                Err(reason) => {
+                    eprintln!("note: malformed tool call ({reason}); stopping");
+                    break;
+                }
+            }
         }
         if SpecialToken::from_id(next).is_none() {
             generated.push(next);
         }
+        if session.step(next.get()).is_err() {
+            stopped_at_limit = true;
+            break;
+        }
+    }
+    if stopped_at_limit {
+        eprintln!("note: stopped at max_seq_len");
+    }
+    if !trace_calls.is_empty() {
+        eprintln!(
+            "tool-trace: {}",
+            serde_json::to_string(&trace_calls).unwrap_or_default()
+        );
     }
 
     let text = tokenizer
@@ -136,6 +223,59 @@ fn generate(args: &[String]) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     println!("{text}");
     Ok(())
+}
+
+/// Converts the compact call spelling `name(a,b)` into the canonical JSON
+/// call form; `None` when the text is not a compact two-integer call.
+fn compact_call_to_json(call_text: &str) -> Option<String> {
+    let text = call_text.trim();
+    let (name, arguments) = text.split_once('(')?;
+    let arguments = arguments.strip_suffix(')')?.trim();
+    let (a, b) = arguments.split_once(',')?;
+    let name = name.trim();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let a: i64 = a.trim().parse().ok()?;
+    let b: i64 = b.trim().parse().ok()?;
+    Some(format!(
+        r#"{{"name":"{name}","arguments":{{"a":{a},"b":{b}}}}}"#
+    ))
+}
+
+/// Executes one assistant tool call against the built-in deterministic
+/// Phase 6 gate tools (D-0027): `add` and `multiply` over integer arguments,
+/// given either as the canonical JSON call or the compact `name(a,b)` form
+/// (the simplified gate surface; JSON stays accepted for compatibility).
+/// Returns the `<|result|>` payload as JSON.
+fn execute_tool_call(call_text: &str) -> Result<String, String> {
+    let canonical = match serde_json::from_str::<serde_json::Value>(call_text) {
+        Ok(_) => call_text.to_string(),
+        Err(_) => compact_call_to_json(call_text)
+            .ok_or_else(|| "call is not valid JSON or compact name(a,b)".to_string())?,
+    };
+    let parsed: serde_json::Value =
+        serde_json::from_str(&canonical).map_err(|_| "call is not valid JSON".to_string())?;
+    let name = parsed
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("call has no string name")?;
+    let arguments = parsed
+        .get("arguments")
+        .ok_or("call has no arguments object")?;
+    let argument = |key: &str| {
+        arguments
+            .get(key)
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| format!("argument {key} is not an integer"))
+    };
+    let a = argument("a")?;
+    let b = argument("b")?;
+    match name {
+        "add" => Ok(format!(r#"{{"sum":{}}}"#, a.wrapping_add(b))),
+        "multiply" => Ok(format!(r#"{{"product":{}}}"#, a.wrapping_mul(b))),
+        other => Err(format!("unknown tool {other:?}")),
+    }
 }
 
 fn convert(args: &[String]) -> Result<(), String> {
@@ -523,6 +663,7 @@ fn sft(args: &[String]) -> Result<(), String> {
     let mut sft_data: Option<PathBuf> = None;
     let mut identity = false;
     let mut repeat: usize = 16;
+    let mut tools = false;
     let mut resume = false;
     let mut steps_opt: Option<u64> = None;
     let mut learning_rate: Option<f64> = None;
@@ -551,6 +692,9 @@ fn sft(args: &[String]) -> Result<(), String> {
             }
             "--identity" => {
                 identity = true;
+            }
+            "--tools" => {
+                tools = true;
             }
             "--repeat" => {
                 let raw = value_at(args, "--repeat", &mut index)?;
@@ -626,15 +770,15 @@ fn sft(args: &[String]) -> Result<(), String> {
 
     let tokenizer_path = tokenizer_path.ok_or("missing --tokenizer")?;
     let out_path = out_path.ok_or("missing --out")?;
-    let data_source = match (sft_data, identity) {
-        (Some(_), true) => {
-            return Err("--sft-data and --identity are mutually exclusive".to_string());
+    let data_source = match (&sft_data, identity, tools) {
+        (Some(path), false, false) => {
+            byva_trainer::load_examples(path).map_err(|error| error.to_string())?
         }
-        (None, false) => return Err("missing --sft-data or --identity".to_string()),
-        (Some(path), false) => {
-            byva_trainer::load_examples(&path).map_err(|error| error.to_string())?
+        (None, true, false) => byva_trainer::identity_examples(),
+        (None, false, true) => byva_trainer::tool_behavior_examples(),
+        _ => {
+            return Err("--sft-data, --identity, and --tools are mutually exclusive".to_string());
         }
-        (None, true) => byva_trainer::identity_examples(),
     };
 
     let dataset_source = if resume {
@@ -758,4 +902,49 @@ fn sft(args: &[String]) -> Result<(), String> {
     }
     println!("checkpoint: {}", out_path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tool_call_tests {
+    use super::{compact_call_to_json, execute_tool_call};
+
+    #[test]
+    fn compact_calls_convert_to_the_canonical_json_form() {
+        assert_eq!(
+            compact_call_to_json("add(2,3)").unwrap_or_default(),
+            r#"{"name":"add","arguments":{"a":2,"b":3}}"#
+        );
+        assert_eq!(
+            compact_call_to_json(" multiply( 3 , 4 ) ").unwrap_or_default(),
+            r#"{"name":"multiply","arguments":{"a":3,"b":4}}"#
+        );
+        assert!(compact_call_to_json(r#"{"name":"add","arguments":{"a":2,"b":3}}"#).is_none());
+        assert!(compact_call_to_json("add(2)").is_none());
+        assert!(compact_call_to_json("add(2,3").is_none());
+        assert!(compact_call_to_json("sub(2,3)").is_some());
+    }
+
+    #[test]
+    fn executor_accepts_both_call_spellings() {
+        assert_eq!(
+            execute_tool_call(r#"{"name":"add","arguments":{"a":2,"b":3}}"#).unwrap_or_default(),
+            r#"{"sum":5}"#
+        );
+        assert_eq!(
+            execute_tool_call("add(2,3)").unwrap_or_default(),
+            r#"{"sum":5}"#
+        );
+        assert_eq!(
+            execute_tool_call("multiply(3,4)").unwrap_or_default(),
+            r#"{"product":12}"#
+        );
+        let error = execute_tool_call("sub(2,3)")
+            .err()
+            .unwrap_or_else(|| panic!("expected rejection"));
+        assert!(error.contains("unknown tool"), "{error}");
+        let error = execute_tool_call("not a call")
+            .err()
+            .unwrap_or_else(|| panic!("expected rejection"));
+        assert!(error.contains("not valid JSON"), "{error}");
+    }
 }
