@@ -382,6 +382,34 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   d64 requires gradient clipping in the trainer first (with the Python
   parity mirror and fixture re-recording), recorded as the prerequisite;
   the smoke-scale PASS of the identity gate is unaffected.
+## D-0028 — Trainer gradient clipping: opt-in global L2-norm clip, parity-mirrored
+
+- Status: Accepted
+- Date: 2026-11-28
+- Decision: The ne2410 trainer gains opt-in global-norm gradient clipping.
+  `TrainConfig.clip_norm: Option<f64>` (serialized into checkpoints; `None`
+  keeps every pre-existing run bit-identical, so D-0023/D-0024 fixtures and
+  all recorded optimizer goldens stay valid). When set and the step's
+  supervised token count is positive, gradients are scaled to global L2
+  norm `clip_norm` whenever the raw norm exceeds it: the norm accumulates
+  in f64 in fixed parameter order and the scale is applied in f32, so the
+  clip is deterministic and resume-exact. `byva-cli train` and
+  `byva-cli sft` take `--clip-norm <f64>`. The Python parity mirror
+  (`training/parity_rust_ne2410.py --clip-norm`) applies the same rule.
+  Motivation is recorded evidence from the Phase 6 full-gate attempt
+  (D-0027): without clipping, d64/2L diverges at lr 3e-3/1e-3/5e-4 and
+  oscillates at 1e-4 (train-loss spike 3.43), which blocks any
+  larger-capacity smoke run; a single unclipped spike corrupts the Adam
+  moments.
+- Rationale: clipping is stateless (resume stays bit-exact), opt-in keeps
+  recorded results comparable, and the threshold semantics match the
+  standard global-norm practice.
+- Consequences: parity must be re-run with the mirror whenever the clip
+  rule changes; runs recorded with clipping must name the threshold; the
+  Phase 6 full-gate retry at d64 uses `--clip-norm 1.0`.
+- Parity evidence (with clipping active on both sides, TINY d256/4L,
+  4 steps, AdamW): max abs loss diff **1.090e-06** (gate 5e-3), max abs
+  final-weight diff **2.436e-05** (gate 1e-3) — PASS.
 ## D-0029 — SFT packing root cause and fix: example-aligned windows with boundary-clean loss masking; base overfit and AdamW eps recorded as training findings
 
 - Status: Accepted

@@ -38,9 +38,9 @@ const fn usage() -> &'static str {
 [--seq-len <n>] [--d-model <n>] [--layers <n>] [--heads <n>] [--ffn <n>] [--vocab <n>] \
 [--seed <n>] [--lr <f64>] [--warmup <steps>] [--eval-every <steps>] [--log-every <steps>] \
 [--floor-ratio <f64>] [--weight-decay <f64>] [--save-init <checkpoint>] [--explain-step] \
-[--lang-share-id <f64>] [--lang-band <f64>]\n       byva-cli sft --base <rust checkpoint> --tokenizer <artifact.json> --out <checkpoint> \
+[--lang-share-id <f64>] [--lang-band <f64>] [--clip-norm <f64>] [--eps <f64>]\n       byva-cli sft --base <rust checkpoint> --tokenizer <artifact.json> --out <checkpoint> \
 (--sft-data <jsonl> | --identity | --tools) [--repeat <count>] [--resume] [--steps <count>] [--lr <f64>] \
-[--seq-len <n>] [--token-budget <tokens>] [--seed <n>] [--weight-decay <f64>] \
+[--seq-len <n>] [--token-budget <tokens>] [--seed <n>] [--weight-decay <f64>] [--clip-norm <f64>] [--eps <f64>] \
 [--eval-every <steps>] [--log-every <steps>]"
 }
 
@@ -364,6 +364,8 @@ fn train(args: &[String]) -> Result<(), String> {
     let mut log_every: u64 = 10;
     let mut floor_ratio: f64 = 0.1;
     let mut weight_decay: f64 = 0.0;
+    let mut clip_norm: Option<f64> = None;
+    let mut eps: f64 = 1e-8;
     let mut save_init_path: Option<PathBuf> = None;
     let mut explain = false;
     let mut lang_share_id: Option<f64> = None;
@@ -475,6 +477,19 @@ fn train(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| format!("--floor-ratio requires a number; {}", usage()))?;
             }
+            "--clip-norm" => {
+                let raw = value_at(args, "--clip-norm", &mut index)?;
+                clip_norm = Some(
+                    raw.parse()
+                        .map_err(|_| format!("--clip-norm requires a number; {}", usage()))?,
+                );
+            }
+            "--eps" => {
+                let raw = value_at(args, "--eps", &mut index)?;
+                eps = raw
+                    .parse()
+                    .map_err(|_| format!("--eps requires a number; {}", usage()))?;
+            }
             "--weight-decay" => {
                 let raw = value_at(args, "--weight-decay", &mut index)?;
                 weight_decay = raw
@@ -577,7 +592,7 @@ fn train(args: &[String]) -> Result<(), String> {
             learning_rate,
             beta1: 0.9,
             beta2: 0.999,
-            eps: 1e-8,
+            eps,
             weight_decay,
             clamp_min: 0.25,
             clamp_max: 4.0,
@@ -590,6 +605,7 @@ fn train(args: &[String]) -> Result<(), String> {
             eval_rows: 200,
             mixture_target_id: lang_share_id,
             mixture_band: lang_band,
+            clip_norm,
         };
         Trainer::new(config, packed.train().clone(), packed.val().clone())
             .map_err(|error| error.to_string())?
@@ -672,6 +688,8 @@ fn sft(args: &[String]) -> Result<(), String> {
     let mut seed: u64 = 0;
     let mut weight_decay: f64 = 0.0;
     let mut warmup_steps: u64 = 0;
+    let mut clip_norm: Option<f64> = None;
+    let mut eps: f64 = 1e-8;
     let mut eval_every: u64 = 20;
     let mut log_every: u64 = 10;
 
@@ -738,6 +756,19 @@ fn sft(args: &[String]) -> Result<(), String> {
                 seed = raw
                     .parse()
                     .map_err(|_| format!("--seed requires a number; {}", usage()))?;
+            }
+            "--clip-norm" => {
+                let raw = value_at(args, "--clip-norm", &mut index)?;
+                clip_norm = Some(
+                    raw.parse()
+                        .map_err(|_| format!("--clip-norm requires a number; {}", usage()))?,
+                );
+            }
+            "--eps" => {
+                let raw = value_at(args, "--eps", &mut index)?;
+                eps = raw
+                    .parse()
+                    .map_err(|_| format!("--eps requires a number; {}", usage()))?;
             }
             "--weight-decay" => {
                 let raw = value_at(args, "--weight-decay", &mut index)?;
@@ -835,7 +866,7 @@ fn sft(args: &[String]) -> Result<(), String> {
             learning_rate,
             beta1: 0.9,
             beta2: 0.999,
-            eps: 1e-8,
+            eps,
             weight_decay,
             clamp_min: 0.25,
             clamp_max: 4.0,
@@ -848,6 +879,7 @@ fn sft(args: &[String]) -> Result<(), String> {
             eval_rows: 64,
             mixture_target_id: None,
             mixture_band: 0.1,
+            clip_norm,
         };
         Trainer::fine_tune(
             &base_path,

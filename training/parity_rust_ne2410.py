@@ -134,12 +134,11 @@ def rust_config_to_model_config(config: dict) -> ModelConfig:
     )
 
 
-def run_rust(shards_dir: Path, workdir: Path, steps: int) -> tuple[dict, dict, float]:
+def run_rust(shards_dir: Path, workdir: Path, steps: int, clip_norm: float | None = None) -> tuple[dict, dict, float]:
     init_path = workdir / "rust-init.ckpt"
     final_path = workdir / "rust-final.ckpt"
     started = time.perf_counter()
-    subprocess.run(
-        [
+    command = [
             "cargo", "run", "--release", "-p", "byva-cli", "--", "train",
             "--shards", str(shards_dir),
             "--tokenizer", str(REPO_ROOT / "artifacts" / "tokenizer" / "byva-tokenizer-v1.json"),
@@ -153,14 +152,21 @@ def run_rust(shards_dir: Path, workdir: Path, steps: int) -> tuple[dict, dict, f
             "--lr", "1e-3", "--warmup", "0", "--floor-ratio", "1.0",
             "--weight-decay", "0.01", "--eval-every", "0", "--log-every", "0",
             "--seed", "1",
-        ],
+    ]
+    if clip_norm is not None:
+        command.extend(["--clip-norm", str(clip_norm)])
+    subprocess.run(
+        command,
         cwd=REPO_ROOT, check=True, capture_output=True, text=True,
     )
     rust_seconds = time.perf_counter() - started
     return load_rust_checkpoint(init_path), load_rust_checkpoint(final_path), rust_seconds
 
 
-def run_reference(init_meta: dict, final_meta: dict, tokens: list[int], steps: int) -> tuple[list[float], float, float]:
+def run_reference(
+    init_meta: dict, final_meta: dict, tokens: list[int], steps: int,
+    clip_norm: float | None = None,
+) -> tuple[list[float], float, float]:
     config = rust_config_to_model_config(init_meta["config"])
     model = DecoderOnlyTransformer(config)
     model.load_state_dict(init_meta["_params"], strict=True)
@@ -183,6 +189,14 @@ def run_reference(init_meta: dict, final_meta: dict, tokens: list[int], steps: i
         logits = model(batch_x)
         loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), batch_y.reshape(-1))
         loss.backward()
+        if clip_norm is not None:
+            grads = [p.grad.detach().double() for p in model.parameters() if p.grad is not None]
+            total_norm = torch.linalg.vector_norm(torch.stack([g.norm() for g in grads])).item()
+            if total_norm > clip_norm:
+                scale = torch.tensor(clip_norm / total_norm, dtype=torch.float32).item()
+                for p in model.parameters():
+                    if p.grad is not None:
+                        p.grad.mul_(scale)
         optimizer.step()
         cursor = (cursor + batch_size) % count
         losses.append(loss.item())
@@ -199,6 +213,8 @@ def run_reference(init_meta: dict, final_meta: dict, tokens: list[int], steps: i
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--steps", type=int, default=4)
+    parser.add_argument("--clip-norm", type=float, default=None,
+                        help="enable global-norm gradient clipping on both sides")
     parser.add_argument("--workdir", type=Path, default=None)
     args = parser.parse_args()
     workdir = Path(tempfile.mkdtemp()) if args.workdir is None else args.workdir
@@ -219,13 +235,13 @@ def main() -> int:
     tokens = encode_shards(shards_dir)
     print(f"corpus: {len(docs)} docs, {len(tokens)} tokens -> {shards_dir}")
 
-    init_meta, final_meta, rust_seconds = run_rust(shards_dir, workdir, args.steps)
+    init_meta, final_meta, rust_seconds = run_rust(shards_dir, workdir, args.steps, args.clip_norm)
     rust_losses = final_meta["loss_history"]
     if len(rust_losses) != args.steps:
         raise ValueError(f"rust loss history has {len(rust_losses)} entries, expected {args.steps}")
 
     reference_losses, reference_step_seconds, final_max = run_reference(
-        init_meta, final_meta, tokens, args.steps
+        init_meta, final_meta, tokens, args.steps, args.clip_norm
     )
 
     print("\nstep | rust loss | torch loss | abs diff")

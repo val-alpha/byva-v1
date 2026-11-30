@@ -29,6 +29,7 @@ fn mixture_config(steps: u64, eval_every: u64, eval_rows: usize) -> TrainConfig 
         eval_rows,
         mixture_target_id: Some(0.5),
         mixture_band: 0.1,
+        clip_norm: None,
     };
     config.validate().unwrap_or_else(|e| panic!("{e}"));
     config
