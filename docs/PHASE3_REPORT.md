@@ -1,8 +1,8 @@
 # Phase 3 Report — From-Scratch Pretraining (Reference Implementation)
 
-Status: IMPLEMENTATION PASSED — **the "Real T4 training run" gate item is NOT
-RUN** (no GPU in the build environment; the T4 run is scheduled for Colab, see
-Phase 8 plans). Everything below was actually executed on CPU.
+Status: IMPLEMENTATION PASSED — **the "Real T4 training run" gate item is DONE**
+(2026-12-01, Colab Tesla T4; see the last addendum). Everything below was
+originally executed on CPU.
 
 ## Environment
 
@@ -321,3 +321,69 @@ trainer code path the notebook uses.
   (2,000+ steps, resume verified).
 - Still open: SMALL/GPU run (Colab deferred), Phase 5 Rust runtime vs the
   200 tok/s budget.
+
+## Addendum (2026-12-01): Real T4 training run — gate PASSED + first real behavior results
+
+### Run #7 (SMALL, T4, 10,000 steps) — "Real T4 training run" gate: DONE
+
+- Environment: Colab Tesla T4 15 GB (driver 580.82.07 / CUDA 13.0), 2 vCPU,
+  torch 2.14.1+cu130; run via terminal (user request), monitored by agent.
+- Command: `train.py --config small --device cuda --fp16 --grad-accum 4
+  --seq-len 1024 --batch-size 8 --steps 10000` = 42,484,736 params (D-0013),
+  32,768 tokens/step (token budget 25.6× the CPU d128 runs' 1,280).
+- Corpus: the Addendum-7 composition again (10,000 docs, 103.5 MB, 60:40
+  id:en); tokenizer = the committed production 32,768 artifact (D-0017),
+  NOT retrained. Tokenized stream: 19,544,088 ids.
+- Loss: train 10.4984 → **3.6520** @ 10,000 steps (~2.2 s/step, 9.1 GB VRAM);
+  val_loss **5.8427** — a wide train/val gap appears at this capacity
+  (documented as an open finding; the next levers are data breadth and
+  regularisation, not more tokens: the d128 scaling data shows saturation).
+- The run was interrupted once by the Colab quota at ~step 9,000 and resumed
+  in a fresh runtime. The resume exposed **three never-tested resume-on-CUDA
+  paths**: (1) `torch.load(map_location=cuda)` moves `rng_torch` off the CPU
+  and `set_rng_state` rejects it; (2) `load_checkpoint` builds the model on
+  CPU and `train()` never moved it back; (3) a disabled GradScaler serializes
+  an empty state dict that torch >= 2.14 refuses to load. All three are fixed
+  and regression-tested in PR #14; the resume continued the loss curve
+  continuously (3.5485 @ 9,000 → 3.6520 @ 10,000).
+- New `--token-cache` flag (same PR): the tokenized stream (78 MB int32) is
+  cached under a shard-manifest + tokenizer sha256 fingerprint, so a resume
+  skips the ~15-minute single-threaded re-encode and starts stepping
+  immediately. Fingerprint drift forces a rebuild.
+
+### First real behavior pipeline (SMALL base @ 10,000 steps)
+
+Both SFT runs run on the T4 via a Python driver mirroring `sft.rs` semantics
+(rendering, example-aligned windows, masked loss `sum(l·w)/sum(w)`, fresh
+optimizer; token budget equivalent 8,192 = 8 × 1,024), 1,000 steps, lr 3e-4,
+seed 7. The Rust `sft --base` path requires a Rust-format checkpoint; the
+Python v2 checkpoint converts to weights via `byva-cli convert` (verified:
+68 tensors, 42,484,736 parameters, step 10,000).
+
+- Base smoke generate: no longer degenerate (produces Indonesian sentences
+  with correct spelling; still repetitive — consistent with the val gap).
+- SFT 1 — BYVA-owned dataset (548 examples, repeat 4): masked train 0.6705 /
+  held-out 0.6777. Gate 8-check: 6/8 PASS — identity recall correct in BOTH
+  languages (first time: "Nama saya byva, ... buatan BYV Dev Unorganization
+  (BYV)." / "My name is byva, ... made by BYV Dev Unorganization (BYV)."),
+  no-tool discipline correct (0 calls), tool prompts emit 0 calls (expected:
+  the dataset contains no tool examples).
+- SFT 2 — built-in tool-behavior corpus (D-0027 semantics replicated: 10
+  identity + 48 tool-call + 8 direct-answer examples, repeat 8): masked train
+  0.0761 / held-out 0.0671. Gate 8-check: **7/8 PASS, all non-vacuous** —
+  4/4 tool prompts emit exactly one schema-valid call (`{"name":"add",
+  "arguments":{"a":6,"b":7}}` → `{"sum":13}` twice; `multiply(3,4)` →
+  `{"product":12}` once), 2/2 no-tool prompts emit zero calls, 2/2 identity
+  attributions correct. Remaining FAIL: `Hitung 3 kali 4.` emitted
+  `multiply(3,3)` (one-token argument slip).
+- Comparison with the previous best (CPU TINY d128/4L base): 2/8 PASS and
+  both vacuous (effectively 0/8, degenerate text). Capacity + a real T4 base
+  moved the gate from 0/8 effective to 7/8.
+
+### Artifacts
+
+- `ckpt-small-t4-final-10k.pt` (sha256 8e917145…), both SFT checkpoints,
+  base/sft weights, and the token cache live in the user's Drive
+  (MyDrive/byva/); nothing corpus- or checkpoint-related enters Git (D-0007).
+- SFT driver + gate driver are session-local scripts (mirror `sft.rs`;
+  a native GPU/fine-tune path in the Rust trainer remains open for Phase 6).
