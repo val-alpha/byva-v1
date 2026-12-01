@@ -1,0 +1,52 @@
+{
+  "artifact": "byva-tokenizer-v1.json",
+  "artifact_sha256": "510662d736dd81d9e6008b58366d31794efc34b9bd222132791f6fc8512829dc",
+  "config": {
+    "min_pair_count": 2,
+    "pretokenizer": "none (byte-level, matches Tokenizer::encode_bytes)",
+    "target_merges": 32465,
+    "tie_break": "highest pair count, then lowest left token id, then lowest right token id",
+    "trainer": "byva-tokenizer --bin train_bpe (scaled Rust trainer, D-0021)",
+    "vocab_size": 32768
+  },
+  "corpus": {
+    "bytes": 97930272,
+    "docs": 9962,
+    "kind": "phase2-shards",
+    "manifest_sha256": "a5470153c2421e725b71f3d7bb294869f5637db72d2774fac4779fb13c89a2a7",
+    "normalization": "NFC",
+    "sources": [
+      {
+        "name": "c4_id.jsonl",
+        "sha256": "7a02e949a7fe173e9a97a4beb0325b136a789a24e691111098b64a4df86a281c"
+      },
+      {
+        "name": "fw2_id.jsonl",
+        "sha256": "d05d31d31b61654edff6ddecd80cca356a72a97d5b1462f7fd982869597d33b0"
+      },
+      {
+        "name": "fw_edu_en.jsonl",
+        "sha256": "5614e7166a9f54ef15d3c96e037c6871811f001885cc6eaf6d38887f28a751c9"
+      },
+      {
+        "name": "wiki_en.jsonl",
+        "sha256": "34094f6a54d8bea27f6983899209372dbd326231cad15edf7ce3443308dc2909"
+      },
+      {
+        "name": "wiki_id.jsonl",
+        "sha256": "978c39a622901819c67499f3a421a4b9f5275a646f68a26e84bc3abfd200d4dd"
+      }
+    ]
+  },
+  "decision_refs": [
+    "D-0017",
+    "D-0020",
+    "D-0021"
+  ],
+  "runs_deterministic": "two independent runs produced byte-identical artifacts",
+  "stats": {
+    "bytes_per_token": 5.0107,
+    "token_instances": 19544088
+  },
+  "training_seconds": 77
+}

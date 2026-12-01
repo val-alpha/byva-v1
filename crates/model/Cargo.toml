@@ -1,0 +1,18 @@
+[package]
+name = "byva-model"
+version = "0.1.0"
+description = "BYVA model configuration and architecture definitions"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+byva-tokenizer = { path = "../tokenizer" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

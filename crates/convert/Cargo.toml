@@ -1,0 +1,17 @@
+[package]
+name = "byva-convert"
+version = "0.1.0"
+description = "Conversion tools for the BYVA native checkpoint format"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+byva-data = { path = "../data" }
+byva-model = { path = "../model" }
+byva-runtime = { path = "../runtime" }
+byva-trainer = { path = "../trainer" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

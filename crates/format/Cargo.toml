@@ -1,0 +1,24 @@
+[package]
+name = "byva-format"
+version = "0.1.0"
+description = "BYVA conversation format, renderer, and streaming parser"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+byva-tokenizer = { path = "../tokenizer" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+proptest = "1.6"
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "parser_bench"
+harness = false

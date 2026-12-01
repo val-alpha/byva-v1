@@ -1,0 +1,25 @@
+[package]
+name = "byva-tokenizer"
+version = "0.1.0"
+description = "Deterministic byte-level BPE tokenizer for BYVA"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+unicode-normalization = "0.1"
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+proptest = "1.6"
+unicode-normalization = "0.1"
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "tokenizer_bench"
+harness = false
