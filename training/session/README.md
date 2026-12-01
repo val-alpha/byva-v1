@@ -17,5 +17,12 @@ work survives Colab runtime resets; none of this is imported by CI.
 - `fetch_fresh.py` / `eval_fresh.py` — doc-level generalization diagnostic:
   fetch fresh docs (offsets beyond the training corpus) from the same five
   sources and eval checkpoint loss on them (vs the window-level val split).
+- `pretrain_d192.py` — non-frozen-config pretraining driver for the
+  d192/6L capacity point (9,147,264 params: d192/6L/8H/ffn768/seq 1024).
+  Reconstructed after the 2026-12-01 session driver was lost with its
+  runtime; config was read back from the completed checkpoint
+  `ckpt-d192-6l-final-10k.pt` (user's Drive). Semantics mirror
+  `training/train.py` (same resume/token-cache conventions); the frozen
+  tiny/small configs are untouched.
 
 D-0007 holds: no corpus, checkpoints, or weights are committed here.
