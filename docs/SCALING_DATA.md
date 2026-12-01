@@ -56,12 +56,27 @@ node; when it finishes it supersedes or confirms this point.
 | TINY CPU | 11,670,016 | 2.05 M (2000 × 1024) | PyTorch (Phase 3) | 8.05 (val) | completed; older trainer, seq-len 128 |
 | d128/4L (#5) | 4,741,376 | 10.24 M | pure-Rust | 8.6344 | completed |
 | d128/4L (#6) | 4,741,376 | 20.48 M | pure-Rust | 8.6270 | completed |
-| SMALL T4 (#7) | 42,484,736 | ~249 M at step 7600 (7600 × 32,768; multi-epoch) | PyTorch, GPU fp16 | 3.6463 (train) | PAUSED by Colab quota at ~step 7600 of 10,000; checkpoint + RECOVER notes in user's Drive |
+| d192/6L/8H/ffn768 (Colab C) | 9,147,264 | 10,000 steps (grad-accum not recorded; 82–327 M depending on accum 1 vs 4) | PyTorch, GPU fp16 | 5.6006 (train) / 5.9153 (val) | completed 2026-12-01; ckpt `ckpt-d192-6l-final-10k.pt` (sha256 96a31cda0d59ad9f…) in the user's shared Drive folder |
+| SMALL T4 (#7) | 42,484,736 | ~327 M (10,000 × 32,768; ≈16.7 epochs of the 19.5 M-token corpus) | PyTorch, GPU fp16 | 3.652 (train) / 5.8427 (val) | completed 2026-12-01 (was paused at 7600 by quota; resumed); ckpt `ckpt-small-t4-final-10k.pt` (sha256 8e9171450c8625c4…) in the user's shared Drive folder |
 
 The d128 → d512 (SMALL) jump with ~25× more tokens drops loss from
 ~8.6 to 3.65 while still incomplete — the capacity axis dominates once
 the token axis saturates (observation 2 above). Cross-trainer caveat
 applies to the SMALL point (fp16 + grad-accum 4 on T4 vs fp32 CPU).
+
+Completed Colab capacity points (2026-12-01, both on the same 19.5 M-token
+corpus, 10,000 steps, batch 8, fp16, lr 1e-3):
+
+- d192/6L: val 5.9153 (train 5.6006).
+- SMALL d512/8L: val 5.8427 (train 3.652) — with grad-accum 4, so ~4× the
+  tokens per step and ≈16.7 epochs vs d192's ≈4.2 (if accum 1).
+- Reading: quadrupling width/depth at ~equal steps buys only ~0.07 nats of
+  val on this corpus size, while train loss collapses (overfit regime;
+  fresh-docs eval puts SMALL's true generalization at ~5.66–5.84). The
+  binding constraint at this scale is DATA BREADTH, not capacity — the
+  phase-4 lever is a larger corpus (fewer epochs), not a bigger model.
+  Caveat: tokens/step differ between the two points (grad-accum not
+  recorded in the surviving d192 log), so treat as descriptive.
 
 Pending capacity points, listed in Addendum 7 and still unrun:
 d192/6L at tb1280/16k steps (pure-Rust, closes the cross-trainer gap).
@@ -88,10 +103,15 @@ capacity lever rather than more SFT tricks.
 
 ## Points still worth collecting
 
-1. d192/6L, tb1280, 16k steps (pure-Rust) — fills the capacity axis
-   without changing trainers.
-2. Completion of SMALL run #7 to 10k steps + held-out eval + SFT on
-   top (resume procedure in the user's Drive `RECOVER-run7.md`).
+1. ~~d192/6L capacity point~~ — DONE 2026-12-01 (Colab, PyTorch fp16,
+   val 5.9153; see axis 2). The pure-Rust 16k-step variant remains open to
+   close the cross-trainer gap.
+2. ~~Completion of SMALL run #7 to 10k steps + held-out eval~~ — DONE
+   2026-12-01 (val 5.8427); SFT on top also done (gate 8/8 with the
+   tools-v3 operand-variation set, non-vacuous). Driver preserved in
+   `training/session/` (branch `byva/implementation`).
 3. Second seed for run #5/#6 to turn single-seed points into ranges.
 4. tb1280 with gradient checkpointing (not implemented) to probe
    larger effective batches beyond the 4.2 GB cgroup cap.
+5. Phase-4 corpus scale-up (~10× tokens, epochs → ~1) on d192 or SMALL —
+   the confirmed next lever per axis 2 (overfit diagnosis, fresh-docs eval).
