@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import random
 from pathlib import Path
@@ -228,7 +229,13 @@ def save_checkpoint(
         "rng_torch": torch.get_rng_state(),
         "rng_python": random.getstate(),
         "loss_history": state.loss_history,
-        "scaler": scaler.state_dict() if scaler is not None else None,
+        # A disabled GradScaler serializes an empty state dict that newer
+        # torch refuses to load; persist None instead so resume falls back.
+        "scaler": (
+            scaler.state_dict()
+            if scaler is not None and scaler.is_enabled()
+            else None
+        ),
     }
     torch.save(payload, path)
 
@@ -248,15 +255,24 @@ def load_checkpoint(
     model.load_state_dict(payload["model"])
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
     optimizer.load_state_dict(payload["optimizer"])
-    torch.set_rng_state(payload["rng_torch"])
+    # torch.load(map_location=device) maps EVERY tensor to the device,
+    # including the RNG states, and torch.set_rng_state only accepts CPU
+    # ByteTensors (seen resuming a T4 run with --device cuda). .cpu() is a
+    # no-op copy when the payload was loaded to CPU.
+    torch.set_rng_state(payload["rng_torch"].cpu())
     random.setstate(payload["rng_python"])
     state = TrainState(
         step=payload["step"], loss_history=list(payload["loss_history"])
     )
     scaler = None
     if fmt == "byva-train-checkpoint-v2" and payload.get("scaler") is not None:
-        scaler = torch.amp.GradScaler()
-        scaler.load_state_dict(payload["scaler"])
+        scaler_state = payload["scaler"]
+        if scaler_state:
+            scaler = torch.amp.GradScaler()
+            scaler.load_state_dict(scaler_state)
+        # else: a disabled (non-fp16) GradScaler saves an empty state dict
+        # that torch >= 2.14 refuses to load; treat it as "no scaler" so the
+        # caller falls back to a fresh disabled scaler.
     return model, optimizer, state, scaler
 
 
@@ -309,10 +325,24 @@ def train(
     state = TrainState(step=0, loss_history=[])
     if resume and checkpoint_path is not None and Path(checkpoint_path).exists():
         model, optimizer, state, scaler = load_checkpoint(checkpoint_path, device)
+        # load_checkpoint builds the model on CPU (load_state_dict copies into
+        # existing CPU parameters and never moves the device), so a resumed
+        # run must move the model AND the optimizer state to the target device
+        # explicitly; otherwise batches on cuda fail with a device mismatch
+        # (seen resuming a T4 run with --device cuda).
+        model = model.to(device)
+        for entry in optimizer.state.values():
+            for key, value in entry.items():
+                if torch.is_tensor(value):
+                    entry[key] = value.to(device)
         if model.config != config:
             raise ValueError("checkpoint config differs from requested config")
         if use_fp16 and scaler is None:
             raise ValueError("--fp16 resume needs a v2 checkpoint with scaler state")
+        if scaler is None:
+            # Non-fp16 resume (or a checkpoint saved by a disabled scaler):
+            # keep a passthrough scaler so the training loop is unchanged.
+            scaler = torch.amp.GradScaler(enabled=False)
         model.train()
     train_x = train_x.to(device)
     train_y = train_y.to(device)
@@ -402,6 +432,60 @@ def bpe_token_stream(texts: list[str], artifact: dict) -> list[int]:
     return stream
 
 
+TOKEN_CACHE_FORMAT = "byva-token-stream-v1"
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def token_cache_fingerprint(shard_dir: Path, tokenizer: Path | None) -> str:
+    """Stable fingerprint of everything that determines the token stream.
+
+    The shard manifest hash covers the corpus (build_shards.py writes
+    per-shard sha256 entries); the tokenizer artifact hash covers the BPE
+    merges. Changing either invalidates the cache.
+    """
+    parts: dict[str, str] = {
+        "format": TOKEN_CACHE_FORMAT,
+        "manifest": _sha256_file(shard_dir / "manifest.json"),
+    }
+    if tokenizer is not None:
+        parts["tokenizer"] = _sha256_file(tokenizer)
+    return json.dumps(parts, sort_keys=True)
+
+
+def load_token_cache(path: Path, fingerprint: str) -> list[int] | None:
+    """Returns the cached token stream, or None on miss/fingerprint drift."""
+    if not path.exists():
+        return None
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    if (
+        not isinstance(payload, dict)
+        or payload.get("format") != TOKEN_CACHE_FORMAT
+        or payload.get("fingerprint") != fingerprint
+    ):
+        return None
+    return payload["stream"].tolist()
+
+
+def save_token_cache(path: Path, stream: list[int], fingerprint: str) -> None:
+    """Persists the token stream (int32; vocab 32k fits) atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "format": TOKEN_CACHE_FORMAT,
+        "fingerprint": fingerprint,
+        "stream": torch.tensor(stream, dtype=torch.int32),
+    }
+    tmp = path.with_suffix(".pt.tmp")
+    torch.save(payload, tmp)
+    tmp.rename(path)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -441,6 +525,15 @@ def main() -> int:
     )
     parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument(
+        "--token-cache",
+        type=Path,
+        default=None,
+        help=(
+            "cache file for the tokenized stream; reused when the shard "
+            "manifest and tokenizer artifact are unchanged, rebuilt otherwise"
+        ),
+    )
     args = parser.parse_args()
 
     config = config_by_name(args.config)
@@ -462,13 +555,24 @@ def main() -> int:
         seq_len = config.max_seq_len // 4
         prompt_text = None
     else:
+        if args.smoke and args.token_cache is not None:
+            raise SystemExit("--token-cache is not valid with --smoke")
         texts = load_shard_texts(args.shards)
-        if artifact is not None:
-            stream = bpe_token_stream(texts, artifact)
-            prompt_text = "Once upon a time"
-        else:
-            stream = byte_token_stream(texts)
-            prompt_text = "Once upon a time"
+        fingerprint = token_cache_fingerprint(args.shards, args.tokenizer)
+        stream = None
+        if args.token_cache is not None:
+            stream = load_token_cache(args.token_cache, fingerprint)
+            if stream is not None:
+                print(f"[token-cache] reused {len(stream):,} ids from {args.token_cache}")
+        if stream is None:
+            if artifact is not None:
+                stream = bpe_token_stream(texts, artifact)
+            else:
+                stream = byte_token_stream(texts)
+            if args.token_cache is not None:
+                save_token_cache(args.token_cache, stream, fingerprint)
+                print(f"[token-cache] saved {len(stream):,} ids to {args.token_cache}")
+        prompt_text = "Once upon a time"
         seq_len = args.seq_len
     train_x, train_y, val_x, val_y = make_sequences(stream, seq_len)
     model, state = train(
