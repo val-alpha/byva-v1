@@ -396,6 +396,10 @@ schedule-replan hazard below).
    final point give (tokens, budget, lr, final loss) tuples at a fixed
    4.74M-param model. Next points worth collecting when resources
    allow: tb1280 at 16k steps (full corpus), and d192/6L at tb1280.
+   These points are now curated in `docs/SCALING_DATA.md` (including
+   the completed 16k run: held-out 8.6270 at 20.48M tokens — held-out
+   saturates at the d128 capacity, so the next lever is capacity,
+   not tokens).
 
 ### Operational notes
 
