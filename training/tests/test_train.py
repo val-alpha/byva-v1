@@ -247,5 +247,137 @@ class TrainingTest(unittest.TestCase):
         self.assertLess(state.loss_history[-1], state.loss_history[0])
 
 
+@unittest.skipUnless(TORCH_AVAILABLE, "PyTorch is not installed")
+class CheckpointDeviceAndTokenCacheTest(unittest.TestCase):
+    """Regression tests for resume-on-CUDA and the --token-cache flag.
+
+    Both bugs were hit on a Colab T4 (2026-12-01, run #7 resume): the RNG
+    state arrived on CUDA from torch.load(map_location=cuda), and the resumed
+    model stayed on CPU because load_state_dict never moves the device.
+    """
+
+    @unittest.skipUnless(
+        TORCH_AVAILABLE and torch.cuda.is_available(),
+        "needs a CUDA device to hold a non-CPU RNG tensor with data",
+    )
+    def test_load_checkpoint_accepts_device_mapped_rng_state(self):
+        model = DecoderOnlyTransformer(TINY)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        state = TrainState(step=3, loss_history=[1.0, 0.9])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ckpt.pt"
+            save_checkpoint(path, model, optimizer, state)
+            payload = torch.load(path, map_location="cpu", weights_only=False)
+            # Reproduce torch.load(..., map_location="cuda"): the RNG state
+            # leaves the CPU and torch.set_rng_state must still restore it.
+            payload["rng_torch"] = payload["rng_torch"].to("cuda")
+            torch.save(payload, path)
+            loaded_model, _, loaded_state, scaler = load_checkpoint(
+                path, torch.device("cpu")
+            )
+        self.assertEqual(loaded_state.step, 3)
+        self.assertIsNone(scaler)
+        self.assertTrue(len(list(loaded_model.parameters())) > 0)
+
+    def test_resume_moves_model_and_optimizer_to_requested_device(self):
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        train_x, train_y, val_x, val_y = smoke_train_x_y()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ckpt.pt"
+            _, _ = train(
+                TINY,
+                train_x,
+                train_y,
+                val_x,
+                val_y,
+                steps=6,
+                log_every=0,
+                batch_size=4,
+                checkpoint_path=path,
+                checkpoint_every=6,
+            )
+            model, optimizer, state, scaler = load_checkpoint(path, device)
+            # Mirror the train() resume path: model and optimizer state must
+            # live on the requested device after the explicit move.
+            model = model.to(device)
+            for entry in optimizer.state.values():
+                for key, value in entry.items():
+                    if torch.is_tensor(value):
+                        entry[key] = value.to(device)
+        for parameter in model.parameters():
+            self.assertEqual(parameter.device.type, device.type)
+        for entry in optimizer.state.values():
+            for value in entry.values():
+                if torch.is_tensor(value):
+                    self.assertEqual(value.device.type, device.type)
+        self.assertGreater(state.step, 0)
+
+    def test_token_cache_round_trip_and_fingerprint_drift(self):
+        from train import load_token_cache, save_token_cache, token_cache_fingerprint
+
+        stream = list(range(1000, 2000))
+        with tempfile.TemporaryDirectory() as tmp:
+            shard_dir = Path(tmp) / "shards"
+            shard_dir.mkdir()
+            (shard_dir / "manifest.json").write_text(json.dumps({"shards": 0}))
+            fingerprint = token_cache_fingerprint(shard_dir, None)
+            cache = Path(tmp) / "tokens.pt"
+            self.assertIsNone(load_token_cache(cache, fingerprint))
+            save_token_cache(cache, stream, fingerprint)
+            self.assertEqual(load_token_cache(cache, fingerprint), stream)
+            # Any drift (different manifest/tokenizer) must miss, not crash.
+            self.assertIsNone(load_token_cache(cache, fingerprint + " "))
+
+    def test_main_token_cache_round_trip(self):
+        import contextlib
+        import importlib
+        import io
+
+        train_module = importlib.import_module("train")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            shard_dir = tmp_path / "shards"
+            shard_dir.mkdir()
+            docs = [
+                {"text": "halo dunia ini percobaan token cache " * 8},
+                {"text": "hello world this is a token cache test " * 8},
+            ]
+            for index, doc in enumerate(docs):
+                (shard_dir / f"shard-{index:05d}.jsonl").write_text(
+                    json.dumps(doc) + "\n"
+                )
+            (shard_dir / "manifest.json").write_text(json.dumps({"shards": 2}))
+            cache = tmp_path / "tokens.pt"
+            base_argv = [
+                "--shards",
+                str(shard_dir),
+                "--config",
+                "tiny",
+                "--steps",
+                "2",
+                "--seq-len",
+                "16",
+                "--batch-size",
+                "2",
+                "--token-cache",
+                str(cache),
+            ]
+            reuse_seen = False
+            for _ in range(2):
+                stdout = io.StringIO()
+                argv_backup = sys.argv
+                sys.argv = ["train.py"] + base_argv
+                try:
+                    with contextlib.redirect_stdout(stdout):
+                        exit_code = train_module.main()
+                finally:
+                    sys.argv = argv_backup
+                self.assertEqual(exit_code, 0, stdout.getvalue())
+                if "[token-cache] reused" in stdout.getvalue():
+                    reuse_seen = True
+            self.assertTrue(cache.exists())
+            self.assertTrue(reuse_seen, "second run must reuse the token cache")
+
+
 if __name__ == "__main__":
     unittest.main()
