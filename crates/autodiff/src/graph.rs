@@ -1053,9 +1053,7 @@ impl Graph {
                 logits_row.fill(0.0);
                 for (l, &h) in hidden_row.iter().enumerate() {
                     let t_row = &table_t[l * vocab..(l + 1) * vocab];
-                    for (slot, &t) in logits_row.iter_mut().zip(t_row) {
-                        *slot += h * t;
-                    }
+                    axpy_row(&mut logits_row, h, t_row);
                 }
                 let max = stats[i].max;
                 let inverse = (1.0 / stats[i].sum) as f32;
@@ -1066,9 +1064,7 @@ impl Graph {
                 for (j, &l) in logits_row.iter().enumerate() {
                     let p = f32::exp(l - max) * inverse;
                     let t_row = &table[j * d..(j + 1) * d];
-                    for (w_slot, &t) in weighted.iter_mut().zip(t_row) {
-                        *w_slot += p * t;
-                    }
+                    axpy_row(&mut weighted, p, t_row);
                 }
                 let target_row = &table[target * d..(target + 1) * d];
                 for (slot, (w, t)) in row.iter_mut().zip(weighted.iter().zip(target_row)) {
@@ -1094,9 +1090,7 @@ impl Graph {
                     let scale = row_scale[i];
                     let delta = if j == targets[i] as usize { scale } else { 0.0 };
                     let coefficient = (scale * f64::from(p) - delta) as f32;
-                    for (g_slot, &h) in g_row.iter_mut().zip(hidden_row) {
-                        *g_slot += coefficient * h;
-                    }
+                    axpy_row(g_row, coefficient, hidden_row);
                 }
             }
         });
@@ -1208,6 +1202,87 @@ fn for_each_chunk_mut<T: Send>(
     });
 }
 
+/// Runtime AVX2 probe, resolved once per process. `BYVA_TRAIN_SIMD=0` forces
+/// the scalar path (used for A/B benchmarks and bit-identity tests).
+fn simd_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        if std::env::var("BYVA_TRAIN_SIMD").ok().as_deref() == Some("0") {
+            return false;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("avx2")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    })
+}
+
+/// Elementwise `slot_row[j] += s * row[j]` over the axpy dimension.
+///
+/// The AVX2 path keeps multiply and add as separate instructions (no FMA)
+/// and maps lanes 1:1 onto scalar elements, so every output element still
+/// accumulates in exactly the same order with exactly the same per-op
+/// rounding as the scalar loop: results are bit-identical to the scalar
+/// path on every machine, AVX2 or not (D-0012 determinism discipline).
+#[inline]
+fn axpy_row(slot_row: &mut [f32], s: f32, row: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if simd_enabled() {
+            // Safety: `simd_enabled` probed `avx2` before this call.
+            unsafe { axpy_avx2::axpy(slot_row, s, row) };
+            return;
+        }
+    }
+    for (slot, &value) in slot_row.iter_mut().zip(row) {
+        *slot += s * value;
+    }
+}
+
+/// AVX2 widening for the axpy-form kernels: 8 lanes per vector, 32 lanes
+/// per unrolled iteration, scalar tail. Reduction (accumulation) happens in
+/// the caller's outer loop, so vector width never changes rounding order.
+#[cfg(target_arch = "x86_64")]
+mod axpy_avx2 {
+    use std::arch::x86_64::*;
+
+    /// Safety: the process probe must have confirmed `avx2` before calling.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn axpy(slot_row: &mut [f32], s: f32, row: &[f32]) {
+        // Safety: guaranteed by the caller contract (see function docs).
+        unsafe {
+            let broadcast = _mm256_set1_ps(s);
+            let len = slot_row.len().min(row.len());
+            let slot_ptr = slot_row.as_mut_ptr();
+            let row_ptr = row.as_ptr();
+            let mut j = 0;
+            while j + 32 <= len {
+                for v in 0..4 {
+                    let offset = j + v * 8;
+                    let product = _mm256_mul_ps(broadcast, _mm256_loadu_ps(row_ptr.add(offset)));
+                    let updated = _mm256_add_ps(_mm256_loadu_ps(slot_ptr.add(offset)), product);
+                    _mm256_storeu_ps(slot_ptr.add(offset), updated);
+                }
+                j += 32;
+            }
+            while j + 8 <= len {
+                let product = _mm256_mul_ps(broadcast, _mm256_loadu_ps(row_ptr.add(j)));
+                let updated = _mm256_add_ps(_mm256_loadu_ps(slot_ptr.add(j)), product);
+                _mm256_storeu_ps(slot_ptr.add(j), updated);
+                j += 8;
+            }
+            while j < len {
+                slot_row[j] += s * row[j];
+                j += 1;
+            }
+        }
+    }
+}
+
 /// Contiguous dot product with four independent f32 accumulators (fixed
 /// order, vectorizer-friendly).
 fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
@@ -1263,9 +1338,7 @@ fn batched_nn_rows(
             let a_row = &a[(o * m + i) * k..(o * m + i + 1) * k];
             for (l, &av) in a_row.iter().enumerate() {
                 let b_row = &b[(o * k + l) * n..(o * k + l + 1) * n];
-                for (slot, &bv) in slot_row.iter_mut().zip(b_row) {
-                    *slot += av * bv;
-                }
+                axpy_row(slot_row, av, b_row);
             }
         }
     });
@@ -1375,9 +1448,7 @@ fn batched_nn_backward_rows(
             for i in 0..m {
                 let s = a[(o * m + i) * k + l];
                 let gy_row = &gy[(o * m + i) * n..(o * m + i + 1) * n];
-                for (slot, &y) in slot_row.iter_mut().zip(gy_row) {
-                    *slot += s * y;
-                }
+                axpy_row(slot_row, s, gy_row);
             }
         }
     });
@@ -1410,9 +1481,7 @@ fn batched_nt_backward_rows(
             for j in 0..n {
                 let s = gy[(o * m + i) * n + j];
                 let b_row = &b[(o * n + j) * k..(o * n + j + 1) * k];
-                for (slot, &bv) in slot_row.iter_mut().zip(b_row) {
-                    *slot += s * bv;
-                }
+                axpy_row(slot_row, s, b_row);
             }
         }
     });
@@ -1429,9 +1498,7 @@ fn batched_nt_backward_rows(
             for i in 0..m {
                 let s = gy[(o * m + i) * n + j];
                 let a_row = &a[(o * m + i) * k..(o * m + i + 1) * k];
-                for (slot, &av) in slot_row.iter_mut().zip(a_row) {
-                    *slot += s * av;
-                }
+                axpy_row(slot_row, s, a_row);
             }
         }
     });
@@ -1738,5 +1805,94 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"))
             .unwrap_or_default();
         assert_eq!(grad, &[4.0, 4.0]);
+    }
+
+    /// Deterministic pseudo-random f32 pattern (no external deps).
+    fn axpy_input(seed: u64, len: usize) -> (f32, Vec<f32>, Vec<f32>) {
+        let mut state = seed | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % 4096) as i32 as f32 / 512.0 - 4.0
+        };
+        let s = next();
+        let slot: Vec<f32> = (0..len).map(|_| next()).collect();
+        let row: Vec<f32> = (0..len).map(|_| next()).collect();
+        (s, slot, row)
+    }
+
+    /// The AVX2 path must reproduce the scalar loop bit-for-bit: mul and
+    /// add stay separate and lanes map 1:1 onto elements (D-0012).
+    #[test]
+    fn axpy_avx2_is_bit_identical_to_scalar() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !std::arch::is_x86_feature_detected!("avx2") {
+                return; // nothing to compare against on this machine
+            }
+            for (index, len) in [1usize, 7, 8, 9, 15, 16, 31, 32, 33, 255, 768, 1000]
+                .into_iter()
+                .enumerate()
+            {
+                let (s, slot, row) = axpy_input(0x9E37_79B9_7F4A_7C15 ^ index as u64, len);
+                let mut scalar = slot.clone();
+                for (slot, &value) in scalar.iter_mut().zip(&row) {
+                    *slot += s * value;
+                }
+                let mut widened = slot.clone();
+                // Safety: avx2 probed above.
+                unsafe { axpy_avx2::axpy(&mut widened, s, &row) };
+                for position in 0..len {
+                    assert_eq!(
+                        widened[position].to_bits(),
+                        scalar[position].to_bits(),
+                        "bit mismatch at len {len}, index {position}"
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let (s, slot, row) = axpy_input(1, 33);
+            let mut expected = slot.clone();
+            for (slot, &value) in expected.iter_mut().zip(&row) {
+                *slot += s * value;
+            }
+            let mut actual = slot.clone();
+            axpy_row(&mut actual, s, &row);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    /// The batched matmul kernels route through `axpy_row`, so whatever
+    /// path is enabled on this machine must still match the naive
+    /// sequential-accumulation reference bit-for-bit.
+    #[test]
+    fn batched_nn_rows_matches_naive_reference_bitwise() {
+        let (batches, m, k, n) = (2usize, 5usize, 37usize, 65usize);
+        let (_, a, _) = axpy_input(42, batches * m * k);
+        let (_, b, _) = axpy_input(1337, batches * k * n);
+        let mut out = vec![0.0f32; batches * m * n];
+        batched_nn_rows(&mut out, &a, &b, batches, m, k, n);
+        let mut reference = vec![0.0f32; batches * m * n];
+        for o in 0..batches {
+            for i in 0..m {
+                for j in 0..n {
+                    let mut total = 0.0f32;
+                    for l in 0..k {
+                        total += a[(o * m + i) * k + l] * b[(o * k + l) * n + j];
+                    }
+                    reference[(o * m + i) * n + j] = total;
+                }
+            }
+        }
+        for position in 0..out.len() {
+            assert_eq!(
+                out[position].to_bits(),
+                reference[position].to_bits(),
+                "bit mismatch at {position}"
+            );
+        }
     }
 }

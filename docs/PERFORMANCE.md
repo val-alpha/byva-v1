@@ -234,3 +234,41 @@ Gate results (D-0022/K6, honest record):
   non-default flag; re-evaluation deferred to a larger-batch/corpus setting.
 - p99 step latency recorded above (3.401 s AdamW / 3.276 s SignTrust) next to
   the means, per the K6 latency discipline row.
+
+## Trainer axpy kernels: AVX2 widening (D-0022 Rev 2, first slice)
+
+- Date: 2026-12-02. Toolchain: rustc 1.100.0 release; same sandbox
+  (Xeon 6985P-C, 5 cores) as the R5 baseline above.
+- Scope: the elementwise `slot += s * row` axpy inner loops of the
+  batched matmul forward/backward kernels and the tied-CE backward now
+  dispatch to an AVX2 path (`axpy_row`) when the CPU supports `avx2`;
+  `BYVA_TRAIN_SIMD=0` forces the scalar path for A/B runs. The AVX2 path
+  uses separate mul+add (no FMA) with 1:1 lane mapping, so accumulation
+  order and per-op rounding are unchanged: results are bit-identical to
+  the scalar path by construction, and `dot_f32` reduction kernels stay
+  scalar (wider reductions would change rounding order).
+- Protocol: TINY, 1024 tokens/step, 40 steps, AdamW lr 1e-3 wd 1e-2,
+  seed 1, log-every 1 (step-1 warmup excluded from samples).
+- Bit-identity verification: the scalar and AVX2 runs produced
+  **identical loss histories for all 40 steps** and the final
+  checkpoints match with **max abs weight diff 0.0**. Unit tests pin the
+  AVX2-vs-scalar bit identity across sizes 1..1000 and the kernel against
+  a naive sequential reference.
+
+| Trainer | mean s/step | p50 | p99 |
+|---|---|---|---|
+| ne2410 scalar (BYVA_TRAIN_SIMD=0) | **2.791** | 2.754 | 3.018 |
+| ne2410 AVX2 axpy (default) | **2.399** | 2.406 | 2.529 |
+| PyTorch reference (same session) | 0.317 | - | - |
+
+Gate results (honest record):
+
+- AVX2 axpy slice: **1.16x** over the scalar path on mean step time — a
+  real but modest gain; the K6 throughput gate (>= 2x PyTorch) remains
+  **FAIL** at **0.13x** (7.6x slower). The remaining gap is dominated by
+  memory-bound transfer at these tile sizes, the scalar dot-form
+  reductions, and MKL's AVX-512 dispatch.
+- Follow-up candidates (recorded, not started): FMA accumulation
+  (requires a tolerance-based parity decision, breaks bit-identity with
+  the scalar path), SIMD dot-form reductions (same constraint),
+  elementwise kernel widening (gelu/softmax/layer-norm backward).
