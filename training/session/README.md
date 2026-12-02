@@ -25,4 +25,33 @@ work survives Colab runtime resets; none of this is imported by CI.
   `training/train.py` (same resume/token-cache conventions); the frozen
   tiny/small configs are untouched.
 
+## Phase-4 corpus pipeline (2026-12-02, reconstructed after runtime loss)
+
+The original three scripts only lived in /content/byva-work and were lost
+with the runtime; rebuilt from the phase-4 spec and re-verified against the
+live HF hub (2026-12-02):
+
+- `fetch_corpus_v2_parquet.py` — 5-source corpus fetcher (c4-id, wiki-id,
+  wiki-en, fw2-ind, fw-edu) with per-source doc budgets (12k/12k/10k/8k/8k)
+  and a global offset >= 2500 per source so nothing overlaps the phase-3
+  corpus. c4 parts stream through an incremental gzip decoder (download
+  stops at budget); parquet files are downloaded whole (HTTP-Range
+  resumable) and read with pyarrow (required, not vendored). Reruns resume
+  from state.json without double-counting. Verified file counts: c4-id =
+  1024 parts (`c4-id.tfrecord-NNNNN-of-01024.json.gz` — the earlier 00512
+  guess 404s), wikipedia en=41/id=3, fineweb-2 ind_Latn/train=32,
+  fineweb-edu sample/10BT=14 (000..013).
+- `build_cache_parallel.py` — 2-worker pre-encoder from a shard directory
+  to a `--token-cache` payload. Imports fingerprint/atomic-save helpers
+  from `train.py` itself (`byva-token-stream-v1`, json.dumps sort_keys,
+  torch.int32, .pt.tmp rename), so format drift is impossible by
+  construction; fingerprint mismatch rebuilds, matching cache is a no-op.
+  Verified byte-parity against train.py's single-process
+  `bpe_token_stream`.
+- `backup_loop4.sh` — checkpoint backup loop for Drive: rolling
+  `${PREFIX}-latest.pt` every LOOP seconds (default 120) plus tagged
+  `${PREFIX}-stepNNNN.pt` every 1000 steps (step read from the ckpt v2
+  payload). Target: the shared folder mounted at
+  `/content/drive/MyDrive/byva (1)`.
+
 D-0007 holds: no corpus, checkpoints, or weights are committed here.
