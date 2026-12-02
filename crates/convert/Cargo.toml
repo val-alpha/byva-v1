@@ -5,6 +5,7 @@ description = "Conversion tools for the BYVA native checkpoint format"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+license.workspace = true
 
 [dependencies]
 byva-data = { path = "../data" }
