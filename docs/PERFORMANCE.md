@@ -324,3 +324,62 @@ Gate results (honest record):
 - Next candidates (recorded, not started): packed register-blocked GEMM
   panels (6x16 form, 4-deep k unroll), vectorized AVX2 `exp` for the CE
   softmax sweep, vectorized max/sum scans.
+
+## Trainer GEMM tier round 2: AVX2 softmax/erf + wgrad reshape (D-0022 Rev 2, third slice)
+
+Third acceleration slice, same TINY protocol (1024 tokens/step, 40 steps,
+AdamW lr 1e-3 wd 1e-2, seed 1, step-1 warmup excluded, p50 over runs).
+
+- `softmax_avx2` (CE): the 33.5M-probability sweep now runs a degree-5
+  AVX2 `exp` (XNNPACK `rr2`-style reduction, constants from the published
+  polynomial; max rel err ~1.7e-7) with vectorized max scans and 8-lane
+  tree partials folded into the f64 sum. Replaces the scalar `f32::exp`
+  sweep (previously measured ~113 ms/step in isolation).
+- CE kernels widened to 6x16 register tiles (`nn_rows`, `nt_rows`,
+  `wgrad_rows`); the scalar fallback tile was removed. `nt` vectorizes
+  over `k` (the row-major-`b`-column form is incorrect, caught by test).
+- `gelu_avx2`: exact-erf GELU forward/backward elementwise kernels
+  (Abramowitz & Stegun 7.1.26 erf, abs err <= 1.5e-7; `exp(-x^2)` reuses
+  the degree-5 `exp8`). Measured in isolation through the public graph
+  API: scalar f64-erf path 33 ms/step (4 layers) -> 18 ms/step vectorized.
+  The earlier "GELU dominates" hypothesis (~200 ms/step) was wrong - the
+  libm erf sweep is far cheaper than first estimated; recorded here so
+  the wrong estimate is not repeated.
+- `wgrad` loop order: `jt` outer, `lt` middle, `i` inner in 128-row
+  blocks, so the strided `a` column tile stays L1-resident across the
+  `lt` sweep. A/B (same machine state): 311-421 ms -> 216-241 ms for the
+  CE gtable shape.
+- `wgrad` tall-`m` fast path: for `m >= 128` the operand `a` is
+  materialized transposed (8x8 in-register AVX2 transpose, parallel over
+  row blocks) and the op reuses the `nn` kernel, which sustains ~2x the
+  outer-product kernel's throughput. A/B (same machine state): CE gtable
+  216-241 ms -> 132-146 ms (~118-130 GFLOPS).
+- Measured NON-win (kept as a record): transposing `b` to route the CE
+  forward `nt` through the `nn` kernel did not improve time - with
+  `k=256` small the nn sweep re-reads all of `b` from L3/DRAM per row
+  tile regardless of layout, so the transpose pass is pure overhead.
+  The direct `nt` kernel remains the CE forward path.
+
+| Trainer | p50 s/step | vs legacy scalar |
+|---|---|---|
+| scalar (BYVA_TRAIN_SIMD=0) | 2.707 | 1.00x |
+| blocked-CE axpy tier | 2.020 | 1.34x |
+| FMA tier, slice 2 (previous) | 1.184 | 2.29x |
+| **FMA tier, slice 3 (this)** | **~1.11** | **~2.4x** |
+| PyTorch reference (same session) | 0.313 | - |
+
+- Numerical parity vs PyTorch (fresh workdir, 40 steps): **PASS** -
+  max abs loss diff 1.1e-05 (gate 5e-03), max abs final weight diff
+  4.4e-05 (gate 1e-03). Final-step training loss identical to slice 2
+  (4.0092): the AVX2 polynomial paths stay inside every tolerance gate.
+- Gate status (honest record): K6 (>= 2x PyTorch) still **FAIL**
+  (~0.28x). Machine noise on this shared host is +/-10% run to run;
+  all slice-3 claims above are same-session A/B pairs.
+- Remaining profile (measured, layers=1 vs layers=4 deltas + isolated
+  kernels): CE matmuls ~450 ms/step (nt ~150 ms at ~105-130 GFLOPS is
+  the largest single kernel), attention block ~80 ms/layer (causal
+  softmax still scalar; heads/reshape copies), FFN ~70 ms/layer,
+  CE softmax now AVX2.
+- Next candidates: AVX2 causal softmax (attention), packed-panel `nt`
+  (6x16 tiles cannot go wider without spills; needs a BLAS-style packed
+  micro-kernel), AdamW update fusion, gradient-accumulation copies.

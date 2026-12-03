@@ -278,7 +278,7 @@ fn ce_forward_blocked(
             {
                 let row_offset = index * rows_per_task;
                 scope.spawn(move || {
-                    ce_softmax_task(prob_chunk, row_chunk, row_offset, targets, dims);
+                    ce_softmax_task(prob_chunk, row_chunk, row_offset, targets, dims, true);
                 });
             }
         });
@@ -367,37 +367,48 @@ fn ce_forward_task(
             row_offset + block_start,
             targets,
             dims,
+            false,
         );
     }
 }
 
 /// Softmax statistics for one row partition: `probs` starts at row
 /// `row_offset` and holds whole rows, `rows_chunk` mirrors those rows. Reads
-/// the target logit, then rewrites the row with its exponentials.
+/// the target logit, then rewrites the row with its exponentials. `fast`
+/// selects the AVX2 exp/scan sweep (FMA tier only; the axpy tier keeps the
+/// scalar sweep for bit-identity).
 fn ce_softmax_task(
     probs: &mut [f32],
     rows_chunk: &mut [CeRowStat],
     row_offset: usize,
     targets: &[u32],
     dims: CeDims,
+    fast: bool,
 ) {
     let vocab = dims.vocab;
     for (r, stat) in rows_chunk.iter_mut().enumerate() {
         let row = row_offset + r;
         let slot = &mut probs[r * vocab..(r + 1) * vocab];
-        let mut max = f32::NEG_INFINITY;
-        for &l in slot.iter() {
-            if l > max {
-                max = l;
-            }
-        }
         let target_logit = slot[targets[row] as usize];
-        let mut sum = 0.0f64;
-        for value in slot.iter_mut() {
-            let e = f32::exp(*value - max);
-            *value = e;
-            sum += f64::from(e);
-        }
+        let (max, sum) = if fast {
+            // Safety: `fast` is only set when `fma_enabled()` probed
+            // `avx2` and `fma`.
+            unsafe { softmax_avx2::softmax_row(slot) }
+        } else {
+            let mut max = f32::NEG_INFINITY;
+            for &l in slot.iter() {
+                if l > max {
+                    max = l;
+                }
+            }
+            let mut sum = 0.0f64;
+            for value in slot.iter_mut() {
+                let e = f32::exp(*value - max);
+                *value = e;
+                sum += f64::from(e);
+            }
+            (max, sum)
+        };
         *stat = CeRowStat {
             max,
             sum,
@@ -993,15 +1004,25 @@ impl Graph {
         self.push_output(Op::LayerNorm { eps }, vec![x, gain, bias], &x_shape, out)
     }
 
-    /// Exact-erf GELU matching `torch.nn.GELU()` (elementwise).
+    /// Exact-erf GELU matching `torch.nn.GELU()` (elementwise). In the FMA
+    /// tier the sweep runs through the AVX2 kernels (`gelu_avx2`, A&S erf
+    /// ~1.5e-7); the scalar reference path stays reachable via the tier
+    /// gates for bit-compatibility.
     pub fn gelu(&mut self, x: NodeId) -> Result<NodeId, AutodiffError> {
         let shape = self.shape(x)?;
         let mut out = self.data(x)?;
-        for_each_chunk_mut(&mut out, 8192, |_start, chunk| {
-            for slot in chunk.iter_mut() {
-                *slot = gelu(*slot);
-            }
-        });
+        if gelu_fast() {
+            for_each_chunk_mut(&mut out, 8192, |_start, chunk| {
+                // Safety: `gelu_fast` guarantees the avx2+fma probe passed.
+                unsafe { gelu_avx2::gelu_slice(chunk) };
+            });
+        } else {
+            for_each_chunk_mut(&mut out, 8192, |_start, chunk| {
+                for slot in chunk.iter_mut() {
+                    *slot = gelu(*slot);
+                }
+            });
+        }
         self.push_output(Op::Gelu, vec![x], &shape, out)
     }
 
@@ -1339,11 +1360,25 @@ impl Graph {
             Op::Gelu => {
                 let x = self.data_ref(inputs[0])?;
                 let mut gx = vec![0.0f32; x.len()];
-                for_each_chunk_mut(&mut gx, 8192, |start, chunk| {
-                    for (offset, slot) in chunk.iter_mut().enumerate() {
-                        *slot = gy[start + offset] * gelu_derivative(x[start + offset]);
-                    }
-                });
+                if gelu_fast() {
+                    for_each_chunk_mut(&mut gx, 8192, |start, chunk| {
+                        // Safety: `gelu_fast` guarantees the avx2+fma probe
+                        // passed.
+                        unsafe {
+                            gelu_avx2::gelu_grad_slice(
+                                chunk,
+                                &gy[start..start + chunk.len()],
+                                &x[start..start + chunk.len()],
+                            )
+                        };
+                    });
+                } else {
+                    for_each_chunk_mut(&mut gx, 8192, |start, chunk| {
+                        for (offset, slot) in chunk.iter_mut().enumerate() {
+                            *slot = gy[start + offset] * gelu_derivative(x[start + offset]);
+                        }
+                    });
+                }
                 self.acc(inputs[0], &gx)?;
             }
             Op::CrossEntropyTied {
@@ -1636,6 +1671,285 @@ fn axpy_row(slot_row: &mut [f32], s: f32, row: &[f32]) {
     }
     for (slot, &value) in slot_row.iter_mut().zip(row) {
         *slot += s * value;
+    }
+}
+
+/// AVX2 helpers for the blocked-CE softmax sweep: vectorized `exp` (degree-5
+/// Cody-Waite polynomial after range reduction, domain-clamped), vectorized
+/// max scan, and 8-lane tree sums folded into the caller's f64 accumulator.
+/// The max is a selection (bit-exact vs any scan order); the sum reorders
+/// rounding vs the scalar sweep, which is acceptable in the FMA tier where
+/// every check is tolerance-based. Constants follow the proven XNNPACK
+/// `rr2`-style reduction (see docs/PERFORMANCE.md).
+#[cfg(target_arch = "x86_64")]
+mod softmax_avx2 {
+    // The constants must match the published polynomial exactly (some are
+    // deliberately not the nearest f32 to a shorter decimal).
+    #![allow(clippy::approx_constant, clippy::excessive_precision)]
+
+    use std::arch::x86_64::*;
+
+    /// Fixed horizontal sum of one 8-lane vector (deterministic lane pairing).
+    #[inline]
+    unsafe fn hsum_ps(v: __m256) -> f32 {
+        // Safety: caller guarantees `avx2`.
+        unsafe {
+            let lo = _mm256_castps256_ps128(v);
+            let hi = _mm256_extractf128_ps(v, 1);
+            let s = _mm_add_ps(lo, hi);
+            let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+            let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 0x55));
+            _mm_cvtss_f32(s)
+        }
+    }
+
+    /// Fixed horizontal max of one 8-lane vector (pure selection).
+    #[inline]
+    unsafe fn hmax_ps(v: __m256) -> f32 {
+        // Safety: caller guarantees `avx2`.
+        unsafe {
+            let lo = _mm256_castps256_ps128(v);
+            let hi = _mm256_extractf128_ps(v, 1);
+            let s = _mm_max_ps(lo, hi);
+            let s = _mm_max_ps(s, _mm_movehl_ps(s, s));
+            let s = _mm_max_ss(s, _mm_shuffle_ps(s, s, 0x55));
+            _mm_cvtss_f32(s)
+        }
+    }
+
+    /// `exp(x)` per lane, ~1.7e-7 max relative error (degree-5 polynomial on
+    /// `[-ln2/2, ln2/2]` after Cody-Waite reduction). Inputs are clamped to
+    /// the proven domain; below the clamp the true result is negligible for
+    /// an f64 sum (absolute error < 4e-38).
+    ///
+    /// Also reused by the GELU kernels (`gelu_avx2`) for `exp(-x^2)` and
+    /// `exp(-x^2/2)`; both domains stay inside the clamp (`-87.0`).
+    ///
+    /// Safety: the process probe must have confirmed `avx2` and `fma`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(super) unsafe fn exp8(x: __m256) -> __m256 {
+        let x = _mm256_max_ps(x, _mm256_set1_ps(-87.0_f32));
+        let log2e = _mm256_set1_ps(1.442_695_f32);
+        let ln2_hi = _mm256_set1_ps(-0.693_145_75_f32);
+        let ln2_lo = _mm256_set1_ps(-1.428_606_8e-6_f32);
+        let t = _mm256_mul_ps(x, log2e);
+        let r = _mm256_round_ps(t, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        let mut f = _mm256_fmadd_ps(r, ln2_hi, x);
+        f = _mm256_fmadd_ps(r, ln2_lo, f);
+        let mut p = _mm256_set1_ps(0.008_301_110_f32);
+        p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.041_906_696_f32));
+        p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.166_674_897_f32));
+        p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.499_990_642_f32));
+        p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.999_999_762_f32));
+        p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(1.0_f32));
+        let j = _mm256_slli_epi32(_mm256_cvtps_epi32(t), 23);
+        _mm256_castsi256_ps(_mm256_add_epi32(j, _mm256_castps_si256(p)))
+    }
+
+    /// Softmax statistics for one probability row: returns `(max, sum)` and
+    /// rewrites `slot` with its exponentials. The max is a pure selection; the
+    /// sum accumulates 8-lane tree partials into f64. Tail elements (len % 8)
+    /// run scalar.
+    ///
+    /// Safety: the process probe must have confirmed `avx2` and `fma`.
+    pub(super) unsafe fn softmax_row(slot: &mut [f32]) -> (f32, f64) {
+        // Safety: guaranteed by the caller contract.
+        unsafe {
+            let len = slot.len();
+            let vec_end = len - len % 8;
+            let mut maxv = _mm256_set1_ps(f32::NEG_INFINITY);
+            let mut i = 0;
+            while i < vec_end {
+                maxv = _mm256_max_ps(maxv, _mm256_loadu_ps(slot.as_ptr().add(i)));
+                i += 8;
+            }
+            let mut max = hmax_ps(maxv);
+            for &v in &slot[vec_end..] {
+                if v > max {
+                    max = v;
+                }
+            }
+            let vmax = _mm256_set1_ps(max);
+            let ptr = slot.as_mut_ptr();
+            let mut sum = 0.0f64;
+            i = 0;
+            while i < vec_end {
+                let ve = exp8(_mm256_sub_ps(_mm256_loadu_ps(ptr.add(i)), vmax));
+                _mm256_storeu_ps(ptr.add(i), ve);
+                sum += f64::from(hsum_ps(ve));
+                i += 8;
+            }
+            for v in &mut slot[vec_end..] {
+                let e = f32::exp(*v - max);
+                *v = e;
+                sum += f64::from(e);
+            }
+            (max, sum)
+        }
+    }
+}
+
+/// AVX2 exact-erf GELU forward/backward: elementwise kernels replacing the
+/// ~30 ns/libm-call `f64::erf` sweeps that dominate the per-layer cost (the
+/// FFN calls GELU once forward and once per backward step on 1M+ elements
+/// per layer). The erf polynomial is Abramowitz & Stegun 7.1.26 (max abs
+/// error 1.5e-7), evaluated per lane in f32; `exp(-x^2)` reuses the proven
+/// degree-5 `exp8` (clamped at -87.0, which doubles as the natural `|x| > 9
+/// => erf = ±1` limit). Reduction order is irrelevant: every output lane
+/// depends on exactly one input lane, so results are deterministic and the
+/// only difference vs the scalar path is polynomial rounding (~1e-7), well
+/// inside every tolerance-based check in the suite.
+#[cfg(target_arch = "x86_64")]
+mod gelu_avx2 {
+    #![allow(clippy::approx_constant, clippy::excessive_precision)]
+
+    use super::softmax_avx2::exp8;
+    use std::arch::x86_64::*;
+
+    /// `erf(x)` per lane, Abramowitz & Stegun 7.1.26 (abs err <= 1.5e-7).
+    /// Sign symmetry via abs + sign-bit restore; `|x| > ~9.3` underflows
+    /// `exp(-x^2)` through the `exp8` clamp and yields exactly ±1.
+    ///
+    /// Safety: the process probe must have confirmed `avx2` and `fma`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn erf8(x: __m256) -> __m256 {
+        // Safety: guaranteed by the caller contract.
+        unsafe {
+            let sign_mask = _mm256_set1_ps(-0.0_f32);
+            let ax = _mm256_andnot_ps(sign_mask, x);
+            let sign = _mm256_and_ps(x, sign_mask);
+            // t = 1 / (1 + p*|x|)
+            let t = _mm256_div_ps(
+                _mm256_set1_ps(1.0_f32),
+                _mm256_fmadd_ps(_mm256_set1_ps(0.327_591_1_f32), ax, _mm256_set1_ps(1.0_f32)),
+            );
+            // Horner over (a5 t + a4) t + ... + a1, then * t
+            let mut poly = _mm256_set1_ps(1.061_405_429_f32);
+            poly = _mm256_fmadd_ps(poly, t, _mm256_set1_ps(-1.453_152_027_f32));
+            poly = _mm256_fmadd_ps(poly, t, _mm256_set1_ps(1.421_413_741_f32));
+            poly = _mm256_fmadd_ps(poly, t, _mm256_set1_ps(-0.284_496_736_f32));
+            poly = _mm256_fmadd_ps(poly, t, _mm256_set1_ps(0.254_829_592_f32));
+            poly = _mm256_mul_ps(poly, t);
+            let e = exp8(_mm256_mul_ps(
+                ax,
+                _mm256_mul_ps(ax, _mm256_set1_ps(-1.0_f32)),
+            ));
+            let y = _mm256_fnmadd_ps(poly, e, _mm256_set1_ps(1.0_f32));
+            _mm256_or_ps(y, sign)
+        }
+    }
+
+    /// GELU forward per lane: `0.5 * x * (1 + erf(x / sqrt(2)))`.
+    ///
+    /// Safety: the process probe must have confirmed `avx2` and `fma`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn gelu8(x: __m256) -> __m256 {
+        // Safety: guaranteed by the caller contract.
+        unsafe {
+            let e = erf8(_mm256_mul_ps(x, _mm256_set1_ps(0.707_106_78_f32)));
+            let half = _mm256_mul_ps(_mm256_set1_ps(0.5_f32), x);
+            _mm256_mul_ps(half, _mm256_add_ps(_mm256_set1_ps(1.0_f32), e))
+        }
+    }
+
+    /// GELU backward per lane: `phi + x * density` with
+    /// `phi = 0.5 (1 + erf(x / sqrt(2)))` and
+    /// `density = exp(-x^2 / 2) / sqrt(2 pi)`.
+    ///
+    /// Safety: the process probe must have confirmed `avx2` and `fma`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn gelu_grad8(x: __m256) -> __m256 {
+        // Safety: guaranteed by the caller contract.
+        unsafe {
+            let e = erf8(_mm256_mul_ps(x, _mm256_set1_ps(0.707_106_78_f32)));
+            let phi = _mm256_mul_ps(
+                _mm256_set1_ps(0.5_f32),
+                _mm256_add_ps(_mm256_set1_ps(1.0_f32), e),
+            );
+            let density = _mm256_mul_ps(
+                exp8(_mm256_mul_ps(_mm256_mul_ps(x, x), _mm256_set1_ps(-0.5_f32))),
+                _mm256_set1_ps(0.398_942_28_f32),
+            );
+            _mm256_fmadd_ps(x, density, phi)
+        }
+    }
+
+    /// Applies the AVX2 GELU forward over a slice (8-lane vectors + scalar
+    /// tail via the reference `gelu`).
+    ///
+    /// Safety: the process probe must have confirmed `avx2` and `fma`.
+    pub(super) unsafe fn gelu_slice(slot: &mut [f32]) {
+        // Safety: guaranteed by the caller contract.
+        unsafe {
+            let len = slot.len();
+            let vec_end = len - len % 8;
+            let ptr = slot.as_mut_ptr();
+            let mut i = 0;
+            while i < vec_end {
+                let v = _mm256_loadu_ps(ptr.add(i));
+                _mm256_storeu_ps(ptr.add(i), gelu8(v));
+                i += 8;
+            }
+            for v in &mut slot[vec_end..] {
+                *v = super::gelu(*v);
+            }
+        }
+    }
+
+    /// Writes `gy[i] * gelu_derivative(x[i])` into `gx` for a slice (8-lane
+    /// vectors + scalar tail via the reference `gelu_derivative`).
+    ///
+    /// Safety: the process probe must have confirmed `avx2` and `fma`.
+    pub(super) unsafe fn gelu_grad_slice(gx: &mut [f32], gy: &[f32], x: &[f32]) {
+        // Safety: guaranteed by the caller contract.
+        unsafe {
+            let len = gx.len().min(gy.len()).min(x.len());
+            let vec_end = len - len % 8;
+            let gx_ptr = gx.as_mut_ptr();
+            let gy_ptr = gy.as_ptr();
+            let x_ptr = x.as_ptr();
+            let mut i = 0;
+            while i < vec_end {
+                let g = gelu_grad8(_mm256_loadu_ps(x_ptr.add(i)));
+                let out = _mm256_mul_ps(_mm256_loadu_ps(gy_ptr.add(i)), g);
+                _mm256_storeu_ps(gx_ptr.add(i), out);
+                i += 8;
+            }
+            for j in vec_end..len {
+                gx[j] = gy[j] * super::gelu_derivative(x[j]);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn erf8_matches_scalar_reference() {
+            if !crate::gemm::fma_enabled() {
+                return;
+            }
+            // Safety: probe confirmed avx2+fma.
+            unsafe {
+                let cases: Vec<f32> = (-40..=40)
+                    .map(|k| k as f32 * 0.35)
+                    .chain([-9.5, -9.4, 9.4, 9.5, 0.0, 1e-6, -1e-6])
+                    .collect();
+                for case in cases {
+                    let x = _mm256_set1_ps(case);
+                    let mut lanes = [0.0f32; 8];
+                    _mm256_storeu_ps(lanes.as_mut_ptr(), erf8(x));
+                    let reference = crate::graph::erf(f64::from(case)) as f32;
+                    for lane in lanes {
+                        assert!(
+                            (lane - reference).abs() < 2e-6,
+                            "erf8({case}) = {lane} vs {reference}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1936,6 +2250,13 @@ fn gelu_derivative(x: f32) -> f32 {
     (phi + x * density) as f32
 }
 
+/// GELU AVX2 tier gate: same gate as the GEMM tier (`fma_enabled`) so the
+/// trainer switches forward/backward elementwise kernels together with the
+/// GEMM kernels under `BYVA_TRAIN_FMA=0` / `BYVA_TRAIN_SIMD=0`.
+fn gelu_fast() -> bool {
+    cfg!(target_arch = "x86_64") && gemm::fma_enabled()
+}
+
 /// Abramowitz & Stegun 7.1.26 erf approximation (max abs error 1.5e-7).
 fn erf(x: f64) -> f64 {
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
@@ -2180,13 +2501,16 @@ mod tests {
         }
         let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&probs), bits(&probs_again));
-        // Cached exponentials must renormalize to the cached row sums.
+        // Cached exponentials must renormalize to the cached row sums. The
+        // FMA tier's sum accumulates f32 8-lane tree partials, so the f64
+        // re-sum may differ by a few f32 ulps of the row total.
+        let renorm_tol = if gemm::fma_enabled() { 1e-4 } else { 1e-9 };
         for i in 0..n {
             let total: f64 = probs[i * vocab..(i + 1) * vocab]
                 .iter()
                 .map(|&e| f64::from(e))
                 .sum();
-            assert!((total - blocked[i].sum).abs() < 1e-9);
+            assert!((total - blocked[i].sum).abs() < renorm_tol);
         }
     }
 
@@ -2265,6 +2589,39 @@ mod tests {
         assert!(out[0].abs() < 1e-7);
         assert!((out[1] - 0.841_344_7).abs() < 1e-5, "got {}", out[1]);
         assert!((out[2] + 0.158_655_25).abs() < 1e-5, "got {}", out[2]);
+    }
+
+    #[test]
+    fn gelu_avx2_slices_match_scalar_reference() {
+        if !gelu_fast() {
+            return;
+        }
+        // Length 41 forces a non-empty scalar tail; values span the erf
+        // polynomial domain including the |x| > 9 clamp region.
+        let values: Vec<f32> = (-100..100)
+            .map(|k| k as f32 * 0.17)
+            .chain([-9.7, -9.3, 9.3, 9.7, 0.0])
+            .collect();
+        // Safety: `gelu_fast` guarantees the avx2+fma probe passed.
+        unsafe {
+            let mut fwd = values.clone();
+            gelu_avx2::gelu_slice(&mut fwd);
+            for (got, &v) in fwd.iter().zip(&values) {
+                let want = gelu(v);
+                assert!((got - want).abs() < 2e-6, "gelu({v}) = {got} vs {want}");
+            }
+            let gy: Vec<f32> = values.iter().map(|v| 1.0 + v * 0.01).collect();
+            let mut gx = vec![0.0f32; values.len()];
+            gelu_avx2::gelu_grad_slice(&mut gx, &gy, &values);
+            for (i, &v) in values.iter().enumerate() {
+                let want = gy[i] * gelu_derivative(v);
+                assert!(
+                    (gx[i] - want).abs() < 2e-6,
+                    "gelu_grad({v}) = {} vs {want}",
+                    gx[i]
+                );
+            }
+        }
     }
 
     #[test]
@@ -2433,6 +2790,7 @@ mod tests {
     }
 
     /// FMA GEMM kernels (nn / nt / wgrad) against a scalar reference.
+
     #[test]
     fn gemm_kernels_match_scalar_reference() {
         if !gemm::fma_enabled() {
