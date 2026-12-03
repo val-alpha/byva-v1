@@ -54,6 +54,8 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--log-every", type=int, default=50,
+                        help="steps between val evals; each eval sweeps the full val split, so on large corpora use 500+")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--fp16", action="store_true")
@@ -109,7 +111,7 @@ def main() -> int:
         steps=args.steps,
         lr=args.lr,
         batch_size=args.batch_size,
-        log_every=50,
+        log_every=args.log_every,
         checkpoint_path=args.checkpoint,
         checkpoint_every=200,
         resume=args.resume,
