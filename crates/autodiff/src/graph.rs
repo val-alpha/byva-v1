@@ -2,15 +2,21 @@
 //!
 //! Ops mirror the frozen D-0013 architecture (pre-norm decoder-only
 //! transformer, causal MHA, exact-erf GELU, tied output head). The
-//! cross-entropy op is tied-logit-free (K2): logits are computed row by row
-//! against the embedding table and the full `[n, vocab]` logits matrix is
-//! never materialized. All reduction orders are fixed, and work that is
-//! independent per output element is split across a fixed partition of the
-//! output, so a given graph evaluates bit-identically for any thread count.
+//! cross-entropy op is tied-logit-free (K2): logits are computed against the
+//! embedding table without ever materializing the full `[n, vocab]` logit
+//! matrix; the blocked fast path additionally caches the per-row softmax
+//! exponentials in an `[n, vocab]` buffer capped at 512 MiB and falls back to
+//! the streaming path beyond that. All reduction orders are fixed, and work
+//! that is independent per output element is split across a fixed partition
+//! of the output, so a given graph evaluates bit-identically for any thread
+//! count.
+
+use std::sync::Arc;
 
 use byva_tensor::Tensor;
 
 use crate::error::AutodiffError;
+use crate::gemm;
 
 /// Handle to a node in the tape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,10 +64,12 @@ enum Op {
     CrossEntropyTied {
         targets: Vec<u32>,
         stats: Vec<CeRowStat>,
+        probs: Option<Arc<Vec<f32>>>,
     },
     CrossEntropyTiedMasked {
         targets: Vec<u32>,
         stats: Vec<CeRowStat>,
+        probs: Option<Arc<Vec<f32>>>,
         weights: Vec<f32>,
         weight_sum: f64,
     },
@@ -178,6 +186,346 @@ fn ce_forward_stats(
         }
     });
     rows
+}
+
+/// Upper bound on the cached probability matrix of the blocked fast path
+/// (`n * vocab * 4` bytes); larger shapes fall back to the streaming path.
+const FAST_CE_MAX_PROB_BYTES: usize = 512 * 1024 * 1024;
+
+/// Rows per block in the blocked cross-entropy path: one block's cache
+/// footprint is its probability slice plus one `[vocab]` table row held hot
+/// for the whole inner sweep.
+const CE_BLOCK_ROWS: usize = 128;
+
+/// Shared shape triple of the cross-entropy ops: `n` rows, hidden width `d`,
+/// vocabulary `vocab`.
+#[derive(Clone, Copy)]
+struct CeDims {
+    n: usize,
+    d: usize,
+    vocab: usize,
+}
+
+/// The blocked fast cross-entropy path needs the AVX2 axpy kernel and a
+/// bounded cache matrix; `BYVA_TRAIN_SIMD=0` disables it entirely so the
+/// legacy streaming path remains reachable for A/B verification.
+fn fast_ce_active(n: usize, vocab: usize) -> bool {
+    if !simd_enabled() {
+        return false;
+    }
+    n.checked_mul(vocab)
+        .and_then(|cells| cells.checked_mul(4))
+        .is_some_and(|bytes| bytes <= FAST_CE_MAX_PROB_BYTES)
+}
+
+/// Forward cross-entropy sweep: per-row statistics plus, on the blocked fast
+/// path, the cached per-row exponentials `exp(logit - max)` that the blocked
+/// backward reuses instead of recomputing logits.
+fn ce_forward(
+    hidden_data: &[f32],
+    table_data: &[f32],
+    targets: &[u32],
+    dims: CeDims,
+) -> (Vec<CeRowStat>, Option<Arc<Vec<f32>>>) {
+    if fast_ce_active(dims.n, dims.vocab) {
+        let (rows, probs) = ce_forward_blocked(hidden_data, table_data, targets, dims);
+        (rows, Some(Arc::new(probs)))
+    } else {
+        (
+            ce_forward_stats(hidden_data, table_data, targets, dims.n, dims.d, dims.vocab),
+            None,
+        )
+    }
+}
+
+/// Blocked forward sweep: logits for a block of rows are accumulated
+/// l-outer / row-inner, so the transposed table streams once per block
+/// instead of once per row. Per element the accumulation order over `l` is
+/// unchanged from the streaming path, so the statistics are bit-identical;
+/// the exponentials are cached in `probs` for the blocked backward.
+fn ce_forward_blocked(
+    hidden_data: &[f32],
+    table_data: &[f32],
+    targets: &[u32],
+    dims: CeDims,
+) -> (Vec<CeRowStat>, Vec<f32>) {
+    let (n, d, vocab) = (dims.n, dims.d, dims.vocab);
+    if gemm::fma_enabled() {
+        // FMA tier: the logits come straight out of the register-tiled nt
+        // kernel over the native table layout (no transpose), then the row
+        // statistics run on the same fixed row partition. Rounding differs
+        // from the axpy tier; determinism is preserved (fixed partition,
+        // register-private accumulators).
+        let mut probs = vec![0.0f32; n * vocab];
+        gemm::batched_nt(&mut probs, hidden_data, table_data, 1, n, vocab, d);
+        let mut rows = vec![
+            CeRowStat {
+                max: 0.0,
+                sum: 0.0,
+                loss: 0.0,
+            };
+            n
+        ];
+        if n == 0 {
+            return (rows, probs);
+        }
+        let rows_per_task = n.div_ceil(parallel_threads()).max(1);
+        std::thread::scope(|scope| {
+            for (index, (prob_chunk, row_chunk)) in probs
+                .chunks_mut(rows_per_task * vocab)
+                .zip(rows.chunks_mut(rows_per_task))
+                .enumerate()
+            {
+                let row_offset = index * rows_per_task;
+                scope.spawn(move || {
+                    ce_softmax_task(prob_chunk, row_chunk, row_offset, targets, dims);
+                });
+            }
+        });
+        return (rows, probs);
+    }
+    let mut table_t = vec![0.0f32; vocab * d];
+    transpose_dt(&mut table_t, table_data, vocab, d);
+    let mut probs = vec![0.0f32; n * vocab];
+    let mut rows = vec![
+        CeRowStat {
+            max: 0.0,
+            sum: 0.0,
+            loss: 0.0,
+        };
+        n
+    ];
+    let threads = parallel_threads();
+    if threads <= 1 || n <= CE_BLOCK_ROWS {
+        ce_forward_task(
+            &mut probs,
+            &mut rows,
+            0,
+            hidden_data,
+            &table_t,
+            targets,
+            dims,
+        );
+        return (rows, probs);
+    }
+    let blocks = n.div_ceil(CE_BLOCK_ROWS);
+    let rows_per_task = blocks.div_ceil(threads) * CE_BLOCK_ROWS;
+    let table_ref: &[f32] = &table_t;
+    let hidden_ref: &[f32] = hidden_data;
+    let targets_ref: &[u32] = targets;
+    std::thread::scope(|scope| {
+        for (index, (prob_chunk, row_chunk)) in probs
+            .chunks_mut(rows_per_task * vocab)
+            .zip(rows.chunks_mut(rows_per_task))
+            .enumerate()
+        {
+            let row_offset = index * rows_per_task;
+            scope.spawn(move || {
+                ce_forward_task(
+                    prob_chunk,
+                    row_chunk,
+                    row_offset,
+                    hidden_ref,
+                    table_ref,
+                    targets_ref,
+                    dims,
+                );
+            });
+        }
+    });
+    (rows, probs)
+}
+
+/// One partition task of `ce_forward_blocked`: whole rows `[row_offset,
+/// row_offset + probs_chunk.len() / vocab)`.
+fn ce_forward_task(
+    probs_chunk: &mut [f32],
+    rows_chunk: &mut [CeRowStat],
+    row_offset: usize,
+    hidden_data: &[f32],
+    table_t: &[f32],
+    targets: &[u32],
+    dims: CeDims,
+) {
+    let (d, vocab) = (dims.d, dims.vocab);
+    let row_count = probs_chunk.len() / vocab;
+    for block_start in (0..row_count).step_by(CE_BLOCK_ROWS) {
+        let span = CE_BLOCK_ROWS.min(row_count - block_start);
+        for l in 0..d {
+            let t_row = &table_t[l * vocab..(l + 1) * vocab];
+            for r in 0..span {
+                let row = row_offset + block_start + r;
+                let h = hidden_data[row * d + l];
+                let slot =
+                    &mut probs_chunk[(block_start + r) * vocab..(block_start + r + 1) * vocab];
+                axpy_row(slot, h, t_row);
+            }
+        }
+        ce_softmax_task(
+            &mut probs_chunk[block_start * vocab..],
+            &mut rows_chunk[block_start..block_start + span],
+            row_offset + block_start,
+            targets,
+            dims,
+        );
+    }
+}
+
+/// Softmax statistics for one row partition: `probs` starts at row
+/// `row_offset` and holds whole rows, `rows_chunk` mirrors those rows. Reads
+/// the target logit, then rewrites the row with its exponentials.
+fn ce_softmax_task(
+    probs: &mut [f32],
+    rows_chunk: &mut [CeRowStat],
+    row_offset: usize,
+    targets: &[u32],
+    dims: CeDims,
+) {
+    let vocab = dims.vocab;
+    for (r, stat) in rows_chunk.iter_mut().enumerate() {
+        let row = row_offset + r;
+        let slot = &mut probs[r * vocab..(r + 1) * vocab];
+        let mut max = f32::NEG_INFINITY;
+        for &l in slot.iter() {
+            if l > max {
+                max = l;
+            }
+        }
+        let target_logit = slot[targets[row] as usize];
+        let mut sum = 0.0f64;
+        for value in slot.iter_mut() {
+            let e = f32::exp(*value - max);
+            *value = e;
+            sum += f64::from(e);
+        }
+        *stat = CeRowStat {
+            max,
+            sum,
+            loss: f64::from(max) + sum.ln() - f64::from(target_logit),
+        };
+    }
+}
+
+/// Blocked backward for the fast path: probabilities come from the cached
+/// forward exponentials instead of being recomputed. `ghidden` accumulates
+/// j-outer / row-inner over row blocks (per-element accumulation order over
+/// `j` unchanged from the streaming path, so it stays bit-identical);
+/// `gtable` keeps the streaming path's vocab-row partition. The only
+/// rounding difference to the streaming path is in `gtable`, whose
+/// probabilities now come from the forward sweep (the streaming path
+/// recomputes them from separately-reduced dot products).
+fn ce_backward_blocked(
+    hidden_data: &[f32],
+    table_data: &[f32],
+    targets: &[u32],
+    stats: &[CeRowStat],
+    row_scale: &[f64],
+    probs: &[f32],
+    dims: CeDims,
+) -> (Vec<f32>, Vec<f32>) {
+    let (n, d, vocab) = (dims.n, dims.d, dims.vocab);
+    let mut ghidden = vec![0.0f32; n * d];
+    const GHIDDEN_BLOCK_ROWS: usize = 128;
+    if gemm::fma_enabled() {
+        // FMA tier: ghidden = probs x table as one register-tiled nn product
+        // (k over the full vocab), then the same per-row scale/shift. The
+        // inverse is applied once per element instead of per accumulation
+        // term, so rounding differs from the axpy tier.
+        let mut raw = vec![0.0f32; n * d];
+        gemm::batched_nn(&mut raw, probs, table_data, 1, n, vocab, d);
+        for (i, row) in ghidden.chunks_mut(d).enumerate() {
+            let scale = row_scale[i];
+            let inverse = (1.0 / stats[i].sum) as f32;
+            let target = targets[i] as usize;
+            for (l, slot) in row.iter_mut().enumerate() {
+                let w = raw[i * d + l] * inverse;
+                *slot = (scale * f64::from(w - table_data[target * d + l])) as f32;
+            }
+        }
+    } else {
+        for_each_chunk_mut(&mut ghidden, GHIDDEN_BLOCK_ROWS * d, |start, chunk| {
+            let row_start = start / d;
+            let row_count = chunk.len() / d;
+            let mut acc = vec![0.0f32; row_count * d];
+            let mut j = 0;
+            while j < vocab {
+                let j_end = (j + 32).min(vocab);
+                for r in 0..row_count {
+                    let i = row_start + r;
+                    let inverse = (1.0 / stats[i].sum) as f32;
+                    let acc_row = &mut acc[r * d..(r + 1) * d];
+                    for (offset, &e) in probs[i * vocab + j..i * vocab + j_end].iter().enumerate() {
+                        let t_row = &table_data[(j + offset) * d..(j + offset + 1) * d];
+                        axpy_row(acc_row, e * inverse, t_row);
+                    }
+                }
+                j = j_end;
+            }
+            for r in 0..row_count {
+                let i = row_start + r;
+                let scale = row_scale[i];
+                let target = targets[i] as usize;
+                let target_row = &table_data[target * d..(target + 1) * d];
+                let out = &mut chunk[r * d..(r + 1) * d];
+                for (slot, (w, t)) in out
+                    .iter_mut()
+                    .zip(acc[r * d..(r + 1) * d].iter().zip(target_row))
+                {
+                    *slot = (scale * f64::from(w - t)) as f32;
+                }
+            }
+        });
+    }
+    let mut gtable = vec![0.0f32; vocab * d];
+    if gemm::fma_enabled() {
+        // FMA tier: split the coefficient so the outer-product wgrad kernel
+        // can consume `probs` directly: gtable[j, l] = sum_i p_ij * s_i *
+        // h_i[l] (via a scaled hidden copy) minus the target scatter
+        // sum_i s_i * h_i[l]. The coefficient rounding differs slightly
+        // from the axpy tier (which folds (scale*p - delta) into one f32
+        // before the multiply).
+        let mut h_scaled = vec![0.0f32; n * d];
+        for (i, row) in h_scaled.chunks_mut(d).enumerate() {
+            let coef = (row_scale[i] / stats[i].sum) as f32;
+            for (l, slot) in row.iter_mut().enumerate() {
+                *slot = coef * hidden_data[i * d + l];
+            }
+        }
+        gemm::batched_wgrad(&mut gtable, probs, &h_scaled, 1, n, vocab, d);
+        for i in 0..n {
+            let target = targets[i] as usize;
+            let g_row = &mut gtable[target * d..(target + 1) * d];
+            let hidden_row = &hidden_data[i * d..(i + 1) * d];
+            axpy_row(g_row, -(row_scale[i] as f32), hidden_row);
+        }
+    } else {
+        for_each_chunk_mut(&mut gtable, 8 * d, |start, chunk| {
+            let first_row = start / d;
+            let row_count = chunk.len() / d;
+            for r in 0..row_count {
+                let g_row = &mut chunk[r * d..(r + 1) * d];
+                for slot in g_row.iter_mut() {
+                    *slot = 0.0;
+                }
+            }
+            for i in 0..n {
+                let hidden_row = &hidden_data[i * d..(i + 1) * d];
+                let scale = row_scale[i];
+                let target = targets[i] as usize;
+                let inverse = (1.0 / stats[i].sum) as f32;
+                let p_slice = &probs[i * vocab + first_row..i * vocab + first_row + row_count];
+                for (r, &e) in p_slice.iter().enumerate() {
+                    let j = first_row + r;
+                    let p = e * inverse;
+                    let delta = if j == target { scale } else { 0.0 };
+                    let coefficient = (scale * f64::from(p) - delta) as f32;
+                    let g_row = &mut chunk[r * d..(r + 1) * d];
+                    axpy_row(g_row, coefficient, hidden_row);
+                }
+            }
+        });
+    }
+    (ghidden, gtable)
 }
 
 struct Node {
@@ -658,10 +1006,12 @@ impl Graph {
     }
 
     /// Tied-logit-free softmax cross-entropy (K2): computes
-    /// `logits = hidden @ table^T` row by row and the mean cross-entropy
-    /// against `targets`, materializing only one `[vocab]` row of logits at
-    /// a time. Gradients flow to both `hidden` and `table`; `targets` is a
-    /// constant.
+    /// `logits = hidden @ table^T` and the mean cross-entropy against
+    /// `targets`. The streaming path materializes one `[vocab]` row of
+    /// logits at a time; on AVX2 hardware with a bounded cache budget the
+    /// blocked fast path caches the per-row exponentials instead (see
+    /// `fast_ce_active`). Gradients flow to both `hidden` and `table`;
+    /// `targets` is a constant.
     pub fn cross_entropy_tied(
         &mut self,
         hidden: NodeId,
@@ -671,13 +1021,15 @@ impl Graph {
         let (n, d, vocab) = validate_ce_inputs(self, hidden, table, targets, "cross_entropy_tied")?;
         let hidden_data = self.data_ref(hidden)?;
         let table_data = self.data_ref(table)?;
-        let rows = ce_forward_stats(hidden_data, table_data, targets, n, d, vocab);
+        let dims = CeDims { n, d, vocab };
+        let (rows, probs) = ce_forward(hidden_data, table_data, targets, dims);
         let total: f64 = rows.iter().map(|row| row.loss).sum();
         let loss = (total / n as f64) as f32;
         self.push_output(
             Op::CrossEntropyTied {
                 targets: targets.to_vec(),
                 stats: rows,
+                probs,
             },
             vec![hidden, table],
             &[],
@@ -718,7 +1070,8 @@ impl Graph {
         let weight_sum: f64 = weights.iter().map(|&weight| f64::from(weight)).sum();
         let hidden_data = self.data_ref(hidden)?;
         let table_data = self.data_ref(table)?;
-        let rows = ce_forward_stats(hidden_data, table_data, targets, n, d, vocab);
+        let dims = CeDims { n, d, vocab };
+        let (rows, probs) = ce_forward(hidden_data, table_data, targets, dims);
         let total: f64 = rows
             .iter()
             .zip(weights)
@@ -733,6 +1086,7 @@ impl Graph {
             Op::CrossEntropyTiedMasked {
                 targets: targets.to_vec(),
                 stats: rows,
+                probs,
                 weights: weights.to_vec(),
                 weight_sum,
             },
@@ -992,18 +1346,28 @@ impl Graph {
                 });
                 self.acc(inputs[0], &gx)?;
             }
-            Op::CrossEntropyTied { targets, stats } => {
+            Op::CrossEntropyTied {
+                targets,
+                stats,
+                probs,
+            } => {
                 let n = self.shape(inputs[0])?[0];
                 let scale = f64::from(gy[0]) / n as f64;
                 let row_scale = vec![scale; n];
-                let (ghidden, gtable) =
-                    self.ce_backward_shared(&inputs, &targets, &stats, &row_scale)?;
+                let (ghidden, gtable) = self.ce_backward_with_probs(
+                    &inputs,
+                    &targets,
+                    &stats,
+                    &row_scale,
+                    probs.as_ref(),
+                )?;
                 self.acc(inputs[0], &ghidden)?;
                 self.acc(inputs[1], &gtable)?;
             }
             Op::CrossEntropyTiedMasked {
                 targets,
                 stats,
+                probs,
                 weights,
                 weight_sum,
             } => {
@@ -1012,14 +1376,46 @@ impl Graph {
                         .iter()
                         .map(|&weight| f64::from(gy[0]) * f64::from(weight) / weight_sum)
                         .collect();
-                    let (ghidden, gtable) =
-                        self.ce_backward_shared(&inputs, &targets, &stats, &row_scale)?;
+                    let (ghidden, gtable) = self.ce_backward_with_probs(
+                        &inputs,
+                        &targets,
+                        &stats,
+                        &row_scale,
+                        probs.as_ref(),
+                    )?;
                     self.acc(inputs[0], &ghidden)?;
                     self.acc(inputs[1], &gtable)?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Shared cross-entropy backward dispatch: the blocked fast path when the
+    /// forward cached probabilities, the streaming path otherwise.
+    fn ce_backward_with_probs(
+        &self,
+        inputs: &[NodeId],
+        targets: &[u32],
+        stats: &[CeRowStat],
+        row_scale: &[f64],
+        probs: Option<&Arc<Vec<f32>>>,
+    ) -> Result<(Vec<f32>, Vec<f32>), AutodiffError> {
+        let Some(probs) = probs else {
+            return self.ce_backward_shared(inputs, targets, stats, row_scale);
+        };
+        let hidden = self.data_ref(inputs[0])?;
+        let table = self.data_ref(inputs[1])?;
+        let hidden_shape = self.shape(inputs[0])?;
+        let table_shape = self.shape(inputs[1])?;
+        let dims = CeDims {
+            n: hidden_shape[0],
+            d: hidden_shape[1],
+            vocab: table_shape[0],
+        };
+        Ok(ce_backward_blocked(
+            hidden, table, targets, stats, row_scale, probs, dims,
+        ))
     }
 
     /// Shared cross-entropy backward: per-row gradient scales are given by
@@ -1325,6 +1721,9 @@ fn batched_nn_rows(
         out.fill(0.0);
         return;
     }
+    if gemm::batched_nn(out, a, b, batches, m, k, n) {
+        return;
+    }
     let min_rows = min_rows_for(k * n);
     for_each_chunk_mut(out, min_rows * n, |start, chunk| {
         let first_row = start / n;
@@ -1345,9 +1744,9 @@ fn batched_nn_rows(
 }
 
 /// `out[batches, m, n] = a[batches, m, k] x b[batches, n, k]^T` per batch.
-/// The transposed operand is re-laid-out into `[k, n]` once per call so the
-/// product runs in the fast axpy form; rows are split across a fixed
-/// partition.
+/// The FMA tier consumes the native `[n, k]` layout directly; the axpy tier
+/// re-lays the operand out into `[k, n]` once per call so the product runs in
+/// the fast axpy form; rows are split across a fixed partition.
 fn batched_nt_rows(
     out: &mut [f32],
     a: &[f32],
@@ -1360,6 +1759,9 @@ fn batched_nt_rows(
     let rows = batches * m;
     if rows == 0 || n == 0 || k == 0 {
         out.fill(0.0);
+        return;
+    }
+    if gemm::batched_nt(out, a, b, batches, m, n, k) {
         return;
     }
     let mut b_t = vec![0.0f32; batches * k * n];
@@ -1421,37 +1823,42 @@ fn batched_nn_backward_rows(
 ) {
     let row_macs = k.max(1) * n.max(1);
     let min_rows = min_rows_for(row_macs);
+    let batches = if m == 0 { 0 } else { ga.len() / (m * k) };
     // ga[(o, i), l] = sum_j gy[(o, i), j] * b[(o, l), j] (dot form).
-    for_each_chunk_mut(ga, min_rows * k, |start, chunk| {
-        let first_row = start / k;
-        let row_count = chunk.len() / k;
-        for r in 0..row_count {
-            let row = first_row + r;
-            let o = row / m;
-            let i = row % m;
-            let gy_row = &gy[(o * m + i) * n..(o * m + i + 1) * n];
-            for l in 0..k {
-                chunk[r * k + l] = dot_f32(gy_row, &b[(o * k + l) * n..(o * k + l + 1) * n]);
-            }
-        }
-    });
-    // gb[(o, l), j] = sum_i a[(o, i), l] * gy[(o, i), j] (axpy over i).
-    for_each_chunk_mut(gb, min_rows * n, |start, chunk| {
-        let first_row = start / n;
-        let row_count = chunk.len() / n;
-        for r in 0..row_count {
-            let row = first_row + r;
-            let o = row / k;
-            let l = row % k;
-            let slot_row = &mut chunk[r * n..(r + 1) * n];
-            slot_row.fill(0.0);
-            for i in 0..m {
-                let s = a[(o * m + i) * k + l];
+    if !gemm::batched_nt(ga, gy, b, batches, m, k, n) {
+        for_each_chunk_mut(ga, min_rows * k, |start, chunk| {
+            let first_row = start / k;
+            let row_count = chunk.len() / k;
+            for r in 0..row_count {
+                let row = first_row + r;
+                let o = row / m;
+                let i = row % m;
                 let gy_row = &gy[(o * m + i) * n..(o * m + i + 1) * n];
-                axpy_row(slot_row, s, gy_row);
+                for l in 0..k {
+                    chunk[r * k + l] = dot_f32(gy_row, &b[(o * k + l) * n..(o * k + l + 1) * n]);
+                }
             }
-        }
-    });
+        });
+    }
+    // gb[(o, l), j] = sum_i a[(o, i), l] * gy[(o, i), j] (axpy over i).
+    if !gemm::batched_wgrad(gb, a, gy, batches, m, k, n) {
+        for_each_chunk_mut(gb, min_rows * n, |start, chunk| {
+            let first_row = start / n;
+            let row_count = chunk.len() / n;
+            for r in 0..row_count {
+                let row = first_row + r;
+                let o = row / k;
+                let l = row % k;
+                let slot_row = &mut chunk[r * n..(r + 1) * n];
+                slot_row.fill(0.0);
+                for i in 0..m {
+                    let s = a[(o * m + i) * k + l];
+                    let gy_row = &gy[(o * m + i) * n..(o * m + i + 1) * n];
+                    axpy_row(slot_row, s, gy_row);
+                }
+            }
+        });
+    }
 }
 
 /// Gradients of `out[batches, m, n] = a[batches, m, k] x b[batches, n, k]^T`.
@@ -1468,40 +1875,49 @@ fn batched_nt_backward_rows(
 ) {
     let row_macs = k.max(1) * n.max(1);
     let min_rows = min_rows_for(row_macs);
+    let batches = if n == 0 || k == 0 {
+        0
+    } else {
+        gb.len() / (n * k)
+    };
     // ga[(o, i), l] = sum_j gy[(o, i), j] * b[(o, j), l] (axpy over j).
-    for_each_chunk_mut(ga, min_rows * k, |start, chunk| {
-        let first_row = start / k;
-        let row_count = chunk.len() / k;
-        for r in 0..row_count {
-            let row = first_row + r;
-            let o = row / m;
-            let i = row % m;
-            let slot_row = &mut chunk[r * k..(r + 1) * k];
-            slot_row.fill(0.0);
-            for j in 0..n {
-                let s = gy[(o * m + i) * n + j];
-                let b_row = &b[(o * n + j) * k..(o * n + j + 1) * k];
-                axpy_row(slot_row, s, b_row);
+    if !gemm::batched_nn(ga, gy, b, batches, m, n, k) {
+        for_each_chunk_mut(ga, min_rows * k, |start, chunk| {
+            let first_row = start / k;
+            let row_count = chunk.len() / k;
+            for r in 0..row_count {
+                let row = first_row + r;
+                let o = row / m;
+                let i = row % m;
+                let slot_row = &mut chunk[r * k..(r + 1) * k];
+                slot_row.fill(0.0);
+                for j in 0..n {
+                    let s = gy[(o * m + i) * n + j];
+                    let b_row = &b[(o * n + j) * k..(o * n + j + 1) * k];
+                    axpy_row(slot_row, s, b_row);
+                }
             }
-        }
-    });
+        });
+    }
     // gb[(o, j), l] = sum_i gy[(o, i), j] * a[(o, i), l] (axpy over i).
-    for_each_chunk_mut(gb, min_rows * k, |start, chunk| {
-        let first_row = start / k;
-        let row_count = chunk.len() / k;
-        for r in 0..row_count {
-            let row = first_row + r;
-            let o = row / n;
-            let j = row % n;
-            let slot_row = &mut chunk[r * k..(r + 1) * k];
-            slot_row.fill(0.0);
-            for i in 0..m {
-                let s = gy[(o * m + i) * n + j];
-                let a_row = &a[(o * m + i) * k..(o * m + i + 1) * k];
-                axpy_row(slot_row, s, a_row);
+    if !gemm::batched_wgrad(gb, gy, a, batches, m, n, k) {
+        for_each_chunk_mut(gb, min_rows * k, |start, chunk| {
+            let first_row = start / k;
+            let row_count = chunk.len() / k;
+            for r in 0..row_count {
+                let row = first_row + r;
+                let o = row / n;
+                let j = row % n;
+                let slot_row = &mut chunk[r * k..(r + 1) * k];
+                slot_row.fill(0.0);
+                for i in 0..m {
+                    let s = gy[(o * m + i) * n + j];
+                    let a_row = &a[(o * m + i) * k..(o * m + i + 1) * k];
+                    axpy_row(slot_row, s, a_row);
+                }
             }
-        }
-    });
+        });
+    }
 }
 
 /// Exact-erf GELU matching `torch.nn.GELU()` (no tanh approximation).
@@ -1715,6 +2131,111 @@ mod tests {
     }
 
     #[test]
+    fn ce_blocked_forward_matches_streaming_bitwise() {
+        let (n, d, vocab) = (37usize, 8usize, 53usize);
+        let hidden: Vec<f32> = (0..n * d)
+            .map(|i| ((i * 7919) % 1009) as f32 / 1009.0 - 0.5)
+            .collect();
+        let table: Vec<f32> = (0..vocab * d)
+            .map(|i| ((i * 104_729) % 1013) as f32 / 1013.0 - 0.5)
+            .collect();
+        let targets: Vec<u32> = (0..n).map(|i| ((i * 7) % vocab) as u32).collect();
+        let legacy = ce_forward_stats(&hidden, &table, &targets, n, d, vocab);
+        let dims = CeDims { n, d, vocab };
+        let (blocked, probs) = ce_forward_blocked(&hidden, &table, &targets, dims);
+        assert_eq!(legacy.len(), blocked.len());
+        for (a, b) in legacy.iter().zip(&blocked) {
+            if gemm::fma_enabled() {
+                // The FMA tier rounds the logits differently, so even the
+                // selected max can move by an ulp; everything is tolerance-
+                // checked while staying deterministic.
+                assert!(
+                    (a.max - b.max).abs() < 1e-4,
+                    "max drift {} vs {}",
+                    a.max,
+                    b.max
+                );
+                assert!(
+                    (a.sum - b.sum).abs() < 1e-4,
+                    "sum drift {} vs {}",
+                    a.sum,
+                    b.sum
+                );
+                assert!(
+                    (a.loss - b.loss).abs() < 1e-4,
+                    "loss drift {} vs {}",
+                    a.loss,
+                    b.loss
+                );
+            } else {
+                assert_eq!(a.max.to_bits(), b.max.to_bits());
+                assert_eq!(a.sum.to_bits(), b.sum.to_bits());
+                assert_eq!(a.loss.to_bits(), b.loss.to_bits());
+            }
+        }
+        // Determinism: a second blocked run is bit-identical.
+        let (again, probs_again) = ce_forward_blocked(&hidden, &table, &targets, dims);
+        for (a, b) in blocked.iter().zip(&again) {
+            assert_eq!(a.loss.to_bits(), b.loss.to_bits());
+        }
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&probs), bits(&probs_again));
+        // Cached exponentials must renormalize to the cached row sums.
+        for i in 0..n {
+            let total: f64 = probs[i * vocab..(i + 1) * vocab]
+                .iter()
+                .map(|&e| f64::from(e))
+                .sum();
+            assert!((total - blocked[i].sum).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn ce_blocked_backward_ghidden_bitwise_and_gtable_close() {
+        let (n, d, vocab) = (23usize, 6usize, 41usize);
+        let hidden: Vec<f32> = (0..n * d)
+            .map(|i| ((i * 6271) % 1013) as f32 / 1013.0 - 0.5)
+            .collect();
+        let table: Vec<f32> = (0..vocab * d)
+            .map(|i| ((i * 3313) % 997) as f32 / 997.0 - 0.5)
+            .collect();
+        let targets: Vec<u32> = (0..n).map(|i| ((i * 5 + 3) % vocab) as u32).collect();
+        let row_scale: Vec<f64> = (0..n).map(|i| 0.5 + i as f64 * 0.01).collect();
+        let dims = CeDims { n, d, vocab };
+        let (stats, probs) = ce_forward_blocked(&hidden, &table, &targets, dims);
+        let mut g = Graph::new();
+        let h = g
+            .leaf(&[n, d], hidden.clone())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let t = g
+            .leaf(&[vocab, d], table.clone())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (gh_stream, gt_stream) = g
+            .ce_backward_shared(&[h, t], &targets, &stats, &row_scale)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (gh_fast, gt_fast) =
+            ce_backward_blocked(&hidden, &table, &targets, &stats, &row_scale, &probs, dims);
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        if gemm::fma_enabled() {
+            let gh_worst = gh_stream
+                .iter()
+                .zip(&gh_fast)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(gh_worst < 1e-3, "ghidden drift {gh_worst}");
+        } else {
+            assert_eq!(bits(&gh_stream), bits(&gh_fast));
+        }
+        let worst = gt_stream
+            .iter()
+            .zip(&gt_fast)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let gt_tol = if gemm::fma_enabled() { 1e-3 } else { 1e-4 };
+        assert!(worst < gt_tol, "gtable drift {worst}");
+    }
+
+    #[test]
     fn layer_norm_constant_row_collapses_to_bias() {
         let mut g = Graph::new();
         let nodes = ids(
@@ -1869,7 +2390,7 @@ mod tests {
     /// path is enabled on this machine must still match the naive
     /// sequential-accumulation reference bit-for-bit.
     #[test]
-    fn batched_nn_rows_matches_naive_reference_bitwise() {
+    fn batched_nn_rows_matches_naive_reference() {
         let (batches, m, k, n) = (2usize, 5usize, 37usize, 65usize);
         let (_, a, _) = axpy_input(42, batches * m * k);
         let (_, b, _) = axpy_input(1337, batches * k * n);
@@ -1888,11 +2409,120 @@ mod tests {
             }
         }
         for position in 0..out.len() {
-            assert_eq!(
-                out[position].to_bits(),
-                reference[position].to_bits(),
-                "bit mismatch at {position}"
-            );
+            if gemm::fma_enabled() {
+                // FMA tier reorders the reduction; deterministic but not
+                // bit-identical to the sequential reference.
+                assert!(
+                    (out[position] - reference[position]).abs() < 1e-3,
+                    "drift at {position}: {} vs {}",
+                    out[position],
+                    reference[position]
+                );
+            } else {
+                assert_eq!(
+                    out[position].to_bits(),
+                    reference[position].to_bits(),
+                    "bit mismatch at {position}"
+                );
+            }
+        }
+        // Determinism: a second run is bit-identical in either tier.
+        let mut again = vec![0.0f32; out.len()];
+        batched_nn_rows(&mut again, &a, &b, batches, m, k, n);
+        assert_eq!(out, again);
+    }
+
+    /// FMA GEMM kernels (nn / nt / wgrad) against a scalar reference.
+    #[test]
+    fn gemm_kernels_match_scalar_reference() {
+        if !gemm::fma_enabled() {
+            return;
+        }
+        // m = 13 keeps at least one full 8-row tile per batch segment so the
+        // AVX2 paths (not just the scalar edges) are exercised.
+        let (batches, m, k, n) = (3usize, 13usize, 41usize, 33usize);
+        let (_, a, _) = axpy_input(7, batches * m * k);
+        let (_, b, _) = axpy_input(11, batches * k * n);
+        let (_, bt, _) = axpy_input(13, batches * n * k);
+        // nn: out[i, j] = sum_l a[i, l] * b[l, j]
+        let mut out = vec![0.0f32; batches * m * n];
+        assert!(gemm::batched_nn(&mut out, &a, &b, batches, m, k, n));
+        for o in 0..batches {
+            for i in 0..m {
+                for j in 0..n {
+                    let total: f32 = (0..k)
+                        .map(|l| a[(o * m + i) * k + l] * b[(o * k + l) * n + j])
+                        .sum();
+                    assert!(
+                        (out[(o * m + i) * n + j] - total).abs() < 1e-2,
+                        "nn drift at ({o}, {i}, {j})"
+                    );
+                }
+            }
+        }
+        // nt: out[i, j] = sum_l a[i, l] * bt[j, l]
+        let mut out_t = vec![0.0f32; batches * m * n];
+        assert!(gemm::batched_nt(&mut out_t, &a, &bt, batches, m, n, k));
+        for o in 0..batches {
+            for i in 0..m {
+                for j in 0..n {
+                    let total: f32 = (0..k)
+                        .map(|l| a[(o * m + i) * k + l] * bt[(o * n + j) * k + l])
+                        .sum();
+                    assert!(
+                        (out_t[(o * m + i) * n + j] - total).abs() < 1e-2,
+                        "nt drift at ({o}, {i}, {j})"
+                    );
+                }
+            }
+        }
+        // wgrad: out[l, j] = sum_i a[i, l] * g[i, j]
+        let (_, g, _) = axpy_input(17, batches * m * n);
+        let mut out_w = vec![0.0f32; batches * k * n];
+        assert!(gemm::batched_wgrad(&mut out_w, &a, &g, batches, m, k, n));
+        for o in 0..batches {
+            for l in 0..k {
+                for j in 0..n {
+                    let total: f32 = (0..m)
+                        .map(|i| a[(o * m + i) * k + l] * g[(o * m + i) * n + j])
+                        .sum();
+                    assert!(
+                        (out_w[(o * k + l) * n + j] - total).abs() < 1e-2,
+                        "wgrad drift at ({o}, {l}, {j})"
+                    );
+                }
+            }
+        }
+        // Second scenario: k above the 512 k-block width exercises the
+        // read-modify-write k-blocking of the nn kernel, and k % 8 == 0
+        // exercises the no-tail path of the nt kernel.
+        let (batches, m, k, n) = (2usize, 9usize, 600usize, 17usize);
+        let (_, a, _) = axpy_input(19, batches * m * k);
+        let (_, b, _) = axpy_input(23, batches * k * n);
+        let (_, bt, _) = axpy_input(29, batches * n * k);
+        let mut out = vec![0.0f32; batches * m * n];
+        assert!(gemm::batched_nn(&mut out, &a, &b, batches, m, k, n));
+        let mut out_t = vec![0.0f32; batches * m * n];
+        assert!(gemm::batched_nt(&mut out_t, &a, &bt, batches, m, n, k));
+        for o in 0..batches {
+            for i in 0..m {
+                for j in 0..n {
+                    let nn_total: f32 = (0..k)
+                        .map(|l| a[(o * m + i) * k + l] * b[(o * k + l) * n + j])
+                        .sum();
+                    assert!(
+                        (out[(o * m + i) * n + j] - nn_total).abs() < 5e-2,
+                        "nn k-blocked drift at ({o}, {i}, {j})"
+                    );
+                    let nt_total: f32 = (0..k)
+                        .map(|l| a[(o * m + i) * k + l] * bt[(o * n + j) * k + l])
+                        .sum();
+                    assert!(
+                        (out_t[(o * m + i) * n + j] - nt_total).abs() < 5e-2,
+                        "nt no-tail drift at ({o}, {i}, {j})"
+                    );
+                }
+            }
         }
     }
 }

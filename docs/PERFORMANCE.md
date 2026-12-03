@@ -272,3 +272,55 @@ Gate results (honest record):
   (requires a tolerance-based parity decision, breaks bit-identity with
   the scalar path), SIMD dot-form reductions (same constraint),
   elementwise kernel widening (gelu/softmax/layer-norm backward).
+
+## Trainer GEMM tier: register-blocked AVX2+FMA + blocked tied-CE (D-0022 Rev 2, second slice)
+
+- Date: 2026-12-03. Toolchain: rustc 1.100.0 release; same sandbox
+  (Xeon 6985P-C, 5 cores, AVX2+FMA).
+- Scope, two escalations stacked:
+  1. **Blocked tied-CE fast path**: the vocab table streams once per
+     128-row block instead of once per row, and the forward exponentials
+     are cached (`probs`, capped at 512 MiB) for reuse by the backward.
+     Forward and `ghidden` stay bit-identical to the streaming path by
+     construction; `gtable` picks up a small documented rounding
+     difference (probabilities come from the forward sweep instead of a
+     dot-product recompute). The cache is bounded and `BYVA_TRAIN_SIMD=0`
+     restores the full legacy path.
+  2. **`gemm` FMA tier**: register-tiled AVX2+FMA kernels
+     (`nn` / `nt` / `wgrad`) with fixed output partitions and
+     register-private accumulators, wired under every dense op and the
+     CE forward/backward. `BYVA_TRAIN_FMA=0` keeps the bit-identical
+     axpy tier; `BYVA_TRAIN_SIMD=0` forces scalar everywhere. FMA
+     reorders the reduction, so this tier is deterministic and
+     thread-count independent but NOT bit-identical to the legacy path;
+     tests switch to tolerance asserts when the tier is active.
+- Kernel notes: `nt` vectorizes over the contiguous `k` dimension with
+  8-lane accumulators and a fixed horizontal-sum tree (the naive
+  column-vectorized form is incorrect for row-major `b`); `nn` uses
+  512-wide k-blocking with read-modify-write output tiles; `wgrad` is a
+  pure outer-product register tile. Kernel tests exercise full tiles,
+  scalar edge tiles, and `k` above the block width.
+- Protocol: TINY, 1024 tokens/step, 40 steps, AdamW lr 1e-3 wd 1e-2,
+  seed 1, log-every 1 (step-1 warmup excluded from samples).
+
+| Trainer | p50 s/step | vs legacy scalar |
+|---|---|---|
+| scalar (BYVA_TRAIN_SIMD=0) | 2.707 | 1.00x |
+| blocked-CE axpy tier (previous slice) | 2.020 | 1.34x |
+| **blocked-CE + FMA tier (default)** | **1.184** | **2.29x** |
+| PyTorch reference (same session) | 0.300 | - |
+
+- Numerical parity vs PyTorch (fresh, 40 steps, FMA tier active):
+  **PASS** — max abs loss diff 3.8e-06 (gate 5e-03), max abs final
+  weight diff 6.5e-05 (gate 1e-03). Both Rust tiers also agree with each
+  other to the printed loss precision (final step loss 4.0092).
+- Gate status (honest record): the K6 throughput gate (>= 2x PyTorch)
+  remains **FAIL** at **0.25x** (3.9x slower than PyTorch's 0.300
+  s/step). Isolation probe at the FMA tier: attention+ffn ≈ 0.394
+  s/step (3-layer delta), CE + overhead ≈ 0.656 s/step. The remaining
+  gap is GEMM efficiency: the kernels sustain roughly ~60 GFLOPS versus
+  MKL's near-peak ~200+ GFLOPS on this CPU; the scalar `exp` sweep over
+  the 33.5M cached probabilities is the other known cost.
+- Next candidates (recorded, not started): packed register-blocked GEMM
+  panels (6x16 form, 4-deep k unroll), vectorized AVX2 `exp` for the CE
+  softmax sweep, vectorized max/sum scans.

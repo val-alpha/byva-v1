@@ -11,6 +11,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod error;
+mod gemm;
 mod graph;
 mod optim;
 
