@@ -455,3 +455,36 @@ runs).
   backward), then AVX2 the grad-accumulate + kill redundant copies;
   (2) packed-panel CE `nt` (~150 ms/step, largest single kernel);
   (3) AdamW update fusion.
+
+## Trainer probe: backward bookkeeping (grad take + AVX2 accumulate) (D-0022 Rev 2, sixth slice)
+
+Sixth acceleration slice, same TINY protocol (1024 tokens/step, 40 steps,
+AdamW lr 1e-3 wd 1e-2, seed 1, log-every 1, step-1 warmup excluded, p50 over
+runs). This is the slice the fifth one's backward-overhead finding pointed
+at.
+
+- Change 1: `propagate` cloned every node's gradient buffer before
+  dispatching (`grad.clone()`); the reverse-order loop guarantees a node's
+  grad is fully consumed by its own propagate step, so the buffer is now
+  **moved out** (`take()`). Leaves put the buffer back (their gradient IS
+  the requested output). One full gradient copy per node eliminated.
+- Change 2: the grad-accumulate in `acc` (`slot += value` loops over
+  multi-MB buffers) now runs an AVX2 8-lane add behind the usual
+  `fma_enabled()` tier gate; elementwise, so value-identical to the scalar
+  loop.
+- Isolated A/B (one full transformer-layer backward, 1024x256): backward
+  total **103 -> ~58.7 ms (-43%)**. The unaccounted ~68 ms/layer between the
+  per-op kernel sums and the layer total was indeed bookkeeping, mostly the
+  per-node grad clone plus scalar accumulate loops.
+- Trainer A/B: AdamW p50 across runs 0.916 / 0.948 / 0.959 (median **0.948**)
+  vs 1.032 entering the slice, i.e. **-8%** (single-slice record: -11% on
+  the fastest run). Campaign total: 1.184 (slice 2) -> 0.948 = **-20%**.
+- Numerical parity vs PyTorch (fresh workdir, 40 steps): **PASS** - max abs
+  loss diff 1.341e-05 (gate 5e-03), max abs final weight diff 4.976e-05
+  (gate 1e-03), identical to the fifth slice's numbers - both changes are
+  value-identical by construction. Final train loss 4.0092, bit-identical.
+- Gate status (honest record): K6 (>= 2x PyTorch) still **FAIL**, now at
+  ~0.31x (PyTorch p50 0.294-0.311 s/step same session).
+- Next candidates: packed-panel CE `nt` (~150 ms/step, largest single
+  kernel), AdamW update fusion, remaining elementwise copies
+  (reshape/slice backward).

@@ -1161,10 +1161,19 @@ impl Graph {
 
     fn propagate(&mut self, index: usize) -> Result<(), AutodiffError> {
         let op = self.nodes[index].op.clone();
-        let gy: Vec<f32> = self.nodes[index].grad.clone().unwrap_or_default();
+        // Take (not clone): a node's grad is fully consumed by its own
+        // propagate step - its consumers (higher indices) already ran in the
+        // reverse loop and never write it again - so moving the buffer out
+        // avoids a full gradient copy per node. Backward runs exactly once
+        // per graph (the trainer builds one graph per step).
+        let gy: Vec<f32> = self.nodes[index].grad.take().unwrap_or_default();
         let inputs = self.nodes[index].inputs.clone();
         match op {
-            Op::Leaf => {}
+            Op::Leaf => {
+                // A leaf's gradient IS the requested output - nothing to
+                // propagate, so put the taken buffer back for `grad()`.
+                self.nodes[index].grad = Some(gy);
+            }
             Op::MatMul => {
                 let a = self.data_ref(inputs[0])?;
                 let b = self.data_ref(inputs[1])?;
@@ -1597,6 +1606,20 @@ impl Graph {
             .ok_or(AutodiffError::UnknownNode { index: id.index() })?;
         match &mut node.grad {
             Some(grad) => {
+                // Elementwise add: every lane depends only on its own input,
+                // so the AVX2 tier is value-identical to the scalar loop.
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if gemm::fma_enabled() && grad.len() == contrib.len() && grad.len() >= 8 {
+                        // Safety: `fma_enabled()` probed `avx2` and `fma`;
+                        // `grad` and `contrib` are equal-length `f32` slices
+                        // and provably disjoint (separate node buffers).
+                        unsafe {
+                            softmax_avx2::add_slices(grad, contrib);
+                        }
+                        return Ok(());
+                    }
+                }
                 for (slot, &value) in grad.iter_mut().zip(contrib) {
                     *slot += value;
                 }
@@ -1800,6 +1823,32 @@ mod softmax_avx2 {
                 sum += f64::from(e);
             }
             (max, sum)
+        }
+    }
+
+    /// `dst[j] += src[j]` for equal-length slices (used by the backward
+    /// grad-accumulate). Lane-independent, so the vectorized form is
+    /// value-identical to the scalar loop; the 8-float tail runs scalar.
+    ///
+    /// Safety: the process probe must have confirmed `avx2` and `fma`;
+    /// `dst` and `src` must be disjoint slices of the same length.
+    pub(super) unsafe fn add_slices(dst: &mut [f32], src: &[f32]) {
+        // Safety: guaranteed by the caller contract.
+        unsafe {
+            let len = dst.len();
+            let vec_end = len - len % 8;
+            let dst_ptr = dst.as_mut_ptr();
+            let src_ptr = src.as_ptr();
+            let mut i = 0;
+            while i < vec_end {
+                let acc = _mm256_loadu_ps(dst_ptr.add(i));
+                let v = _mm256_loadu_ps(src_ptr.add(i));
+                _mm256_storeu_ps(dst_ptr.add(i), _mm256_add_ps(acc, v));
+                i += 8;
+            }
+            for j in vec_end..len {
+                *dst_ptr.add(j) += *src_ptr.add(j);
+            }
         }
     }
 
