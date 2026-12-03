@@ -488,3 +488,45 @@ at.
 - Next candidates: packed-panel CE `nt` (~150 ms/step, largest single
   kernel), AdamW update fusion, remaining elementwise copies
   (reshape/slice backward).
+
+## Trainer probe: packed-panel CE `nt` (column-partitioned) (D-0022 Rev 2, seventh slice)
+
+Seventh acceleration slice, same TINY protocol. Target: the tied-CE logits
+matmul (`out[rows, 32768] = a[rows, 256] x b[32768, 256]^T`, rows=1024 in the
+CE forward) - the largest single kernel left (~150 ms/step).
+
+- Bottleneck (measured): the row-chunked `nt_rows` kernel sweeps ALL 32k
+  columns once per 6-row tile, so the 32 MB `b` table is re-read ~171 times
+  per call (~5+ GB of L3/DRAM traffic). Isolated baseline (temp bench, 5 iters,
+  shape rows=1024 / k=256 / n=32768): **124.06 ms/op = 138.5 GFLOPS**.
+- Change: new `fma::nt_columns` kernel + dispatcher in `batched_nt`. When
+  `b` is huge (`n*k*4 >= 16 MB`) and the per-batch row count is >= 256, the
+  columns are partitioned into disjoint even slices (one per ~thread; the
+  last slice absorbs an odd tail) and rows are processed in 252-row blocks
+  (a multiple of the 6-row tile so tile membership - and therefore the FMA
+  vs scalar path per row - is unchanged). Every `b` element is now read
+  ~rows/252 times instead of ~rows/6. The 6x2 register tile, the TILE-step
+  k sweep, and the accumulation order are byte-for-byte the ones in
+  `nt_rows`, so results are bit-identical. Small MLP/attention shapes never
+  reach the threshold and keep the exact legacy path.
+- Isolated A/B: **124.06 -> ~91.5 ms/op median** (5-run pool 80.3-98.3,
+  ~188 GFLOPS, best 80.3 = 214 GFLOPS) = **~1.35x on the kernel**. A quick
+  ROW_BLOCK sweep (126/252/504) showed no winner outside machine noise
+  (sandbox noise is +-15% run-to-run at this scale); 252 kept. Honest note:
+  the win is real but smaller than hoped - after removing the L3 re-read
+  storm the kernel is bounded by L1/L2 `a` re-reads per 2-column tile
+  (a structural limit of the 6x2 tile at k=256), not by DRAM.
+- Trainer A/B (AdamW p50, 3 fresh runs): 0.891 / 0.869 / 0.908, median
+  **0.891** vs 0.948 entering the slice = **-6%**. Campaign total:
+  1.184 (slice 2) -> 0.891 = **-25%**.
+- Numerical parity vs PyTorch (fresh workdir, 40 steps): **PASS** - max abs
+  loss diff 1.101e-05 (gate 5e-03), max abs final weight diff 4.554e-05
+  (gate 1e-03). Final train loss 4.0092, bit-identical to all previous
+  slices.
+- New test: `nt_columns_matches_nt_rows_bitwise_all_partitions` (bitwise
+  equality against `nt_rows` across 1/2/3/5/8 column slices, tile/block
+  edges, odd n, odd rows).
+- Gate status (honest record): K6 (>= 2x PyTorch) still **FAIL**, now at
+  ~0.30x (PyTorch p50 0.282-0.298 s/step same session).
+- Next candidates: gtable wgrad packed-panel (CE backward), AdamW update
+  fusion, remaining elementwise copies (reshape/slice backward).

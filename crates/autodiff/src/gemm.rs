@@ -429,6 +429,111 @@ mod fma {
         }
     }
 
+    /// Packed-panel variant of `nt_rows` for huge-`b` shapes (the tied-CE
+    /// shape: k=256, n=32768 makes `b` a 32 MB table). `nt_rows` re-reads the
+    /// whole of `b` once per 6-row tile (~170 full 32 MB passes on the CE
+    /// shape, purely from L3/DRAM). Here the COLUMNS `[j0, j1)` are one
+    /// thread's slice and the row loop is blocked: per `ROW_BLOCK` rows the
+    /// thread sweeps only its own `b` slice, so every `b` element is read
+    /// ~`rows / ROW_BLOCK` times instead of ~`rows / 6` times, while the
+    /// `a` row block (`ROW_BLOCK * k * 4 B` = 256 KB) stays L2-resident and
+    /// the 2 KB `b[jt]` tile stays L1-resident across the row block.
+    ///
+    /// The 6x2 register tile, the `TILE`-step `k` sweep, and the accumulation
+    /// order are byte-for-byte the ones in `nt_rows`, and each output element
+    /// is computed exactly once, so results are value-identical to the
+    /// row-chunked path. `[j0, j1)` must be even-bounded except that the last
+    /// slice may end at `n` (odd tail columns are handled scalar).
+    ///
+    /// Safety: the process probe must have confirmed `avx2` and `fma`; the
+    /// caller must partition `[j0, j1)` disjointly across threads (and per
+    /// batch when `batches > 1`).
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn nt_columns(
+        c: &mut [f32],
+        c_row_base: usize,
+        a: &[f32],
+        b: &[f32],
+        rows: usize,
+        n: usize,
+        k: usize,
+        j0: usize,
+        j1: usize,
+    ) {
+        // Multiple of the 6-row tile so block boundaries never split a tile:
+        // tile membership (and therefore the FMA vs scalar path per row) must
+        // match `nt_rows` exactly for bit-identical results.
+        const ROW_BLOCK: usize = 252;
+        // Safety: guaranteed by the caller contract (see module docs).
+        unsafe {
+            let a_ptr = a.as_ptr();
+            let b_ptr = b.as_ptr();
+            let c_ptr = c.as_mut_ptr();
+            let rows6 = rows - rows % 6;
+            let n2 = n - n % 2;
+            let j_end = j1.min(n);
+            // Full 2-column tiles cover `[j0, j_full)`; the odd tail column
+            // (only reachable by the slice that ends at an odd `n`) runs
+            // scalar below.
+            let j_full = j_end.min(n2);
+            let mut ib = 0;
+            while ib < rows6 {
+                let i_end = (ib + ROW_BLOCK).min(rows6);
+                let mut jt = j0;
+                while jt < j_full {
+                    let mut r = ib;
+                    while r < i_end {
+                        let mut acc = [[_mm256_setzero_ps(); 2]; 6];
+                        let mut l = 0;
+                        while l + TILE <= k {
+                            let bv0 = _mm256_loadu_ps(b_ptr.add(jt * k + l));
+                            let bv1 = _mm256_loadu_ps(b_ptr.add((jt + 1) * k + l));
+                            for q in 0..6 {
+                                let av = _mm256_loadu_ps(a_ptr.add((r + q) * k + l));
+                                acc[q][0] = _mm256_fmadd_ps(av, bv0, acc[q][0]);
+                                acc[q][1] = _mm256_fmadd_ps(av, bv1, acc[q][1]);
+                            }
+                            l += TILE;
+                        }
+                        for q in 0..6 {
+                            for (col, acc_c) in acc[q].iter().enumerate() {
+                                let mut sum = hsum_ps(*acc_c);
+                                for t in l..k {
+                                    sum += a[(r + q) * k + t] * b[(jt + col) * k + t];
+                                }
+                                *c_ptr.add((c_row_base + r + q) * n + jt + col) = sum;
+                            }
+                        }
+                        r += 6;
+                    }
+                    jt += 2;
+                }
+                // Odd column edge within this slice's range.
+                for j in j_full..j_end {
+                    for i in ib..i_end {
+                        let mut sum = 0.0f32;
+                        for l in 0..k {
+                            sum += a[i * k + l] * b[j * k + l];
+                        }
+                        *c_ptr.add((c_row_base + i) * n + j) = sum;
+                    }
+                }
+                ib += ROW_BLOCK;
+            }
+            // Global row edge (same scalar path as `nt_rows`).
+            for i in rows6..rows {
+                for j in j0..j_end {
+                    let mut sum = 0.0f32;
+                    for l in 0..k {
+                        sum += a[i * k + l] * b[j * k + l];
+                    }
+                    *c_ptr.add((c_row_base + i) * n + j) = sum;
+                }
+            }
+        }
+    }
+
     /// Fixed horizontal-sum tree for one 8-lane accumulator (deterministic
     /// lane pairing, no reassociation variability).
     #[inline]
@@ -609,6 +714,59 @@ pub(super) fn batched_nt(
     // the nn sweep re-reads all of `b` per row tile from L3/DRAM regardless
     // of layout, so the transpose pass is pure overhead. The direct kernel
     // below stays.
+    //
+    // Packed-panel fast path for huge-`b` shapes (the tied-CE logits matmul:
+    // k=256, n=32768 -> `b` is a 32 MB table). The row-chunked kernel above
+    // re-reads ALL of `b` once per 6-row tile (~170 full 32 MB passes on the
+    // CE shape, ~5+ GB of L3/DRAM traffic - the measured bottleneck at
+    // 124 ms/op / 138 GFLOPS). Instead, partition COLUMNS across threads
+    // (disjoint even slices; the last slice absorbs an odd tail) and block
+    // rows inside `nt_columns`, so every `b` element is read ~rows/256 times
+    // instead of ~rows/6. Small shapes (MLP/attention) never reach the
+    // 16 MB threshold and keep the exact legacy path.
+    let b_bytes = n.saturating_mul(k).saturating_mul(4);
+    if b_bytes >= 16 * 1024 * 1024 && m >= 256 {
+        let threads = parallel_threads();
+        let tiles_total = n / 2; // 2-column tiles; odd tail handled in-kernel
+        let slices = (threads / batches).clamp(1, tiles_total.max(1));
+        let per_slice = tiles_total.div_ceil(slices);
+        let a_ptr = SendPtr(a.as_ptr().cast_mut());
+        let b_ptr = SendPtr(b.as_ptr().cast_mut());
+        let c_ptr = SendPtr(out.as_mut_ptr());
+        std::thread::scope(|scope| {
+            for o in 0..batches {
+                for s in 0..slices {
+                    let t0 = s * per_slice;
+                    if t0 >= tiles_total {
+                        break;
+                    }
+                    let t1 = ((s + 1) * per_slice).min(tiles_total);
+                    let j0 = t0 * 2;
+                    // The last slice absorbs the odd tail column (if any).
+                    let j1 = if s == slices - 1 { n } else { t1 * 2 };
+                    scope.spawn(move || {
+                        // Safety: each task touches a disjoint column range of
+                        // batch `o`'s output rows and its own `b` batch slice;
+                        // the probe confirmed avx2+fma.
+                        unsafe {
+                            fma::nt_columns(
+                                std::slice::from_raw_parts_mut(c_ptr.get().add(o * m * n), m * n),
+                                0,
+                                std::slice::from_raw_parts(a_ptr.get().add(o * m * k), m * k),
+                                std::slice::from_raw_parts(b_ptr.get().add(o * n * k), n * k),
+                                m,
+                                n,
+                                k,
+                                j0,
+                                j1,
+                            );
+                        }
+                    });
+                }
+            }
+        });
+        return true;
+    }
     let min_rows = min_rows_for(k * n);
     for_each_chunk_mut(out, min_rows * n, |start, chunk| {
         let first_row = start / n;
@@ -700,6 +858,56 @@ pub(super) fn batched_wgrad(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn nt_columns_matches_nt_rows_bitwise_all_partitions() {
+        if !super::fma_enabled() {
+            return;
+        }
+        // rows exercise 6-row tiles, block edges (256), and the row tail;
+        // n exercises even widths, 2-column tile edges, and the odd tail.
+        for (rows, n, k) in [
+            (12usize, 8usize, 16usize),
+            (13, 9, 17),
+            (256, 64, 256),
+            (257, 33, 24),
+            (300, 7, 40),
+            (1024, 32768, 256),
+        ] {
+            let mut state = 11u64;
+            let mut next = move || {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) as f32 / u32::MAX as f32 - 0.5
+            };
+            let a: Vec<f32> = (0..rows * k).map(|_| next()).collect();
+            let b: Vec<f32> = (0..n * k).map(|_| next()).collect();
+            let mut reference = vec![0.0f32; rows * n];
+            // Safety: fma_enabled() probed avx2 and fma.
+            unsafe {
+                super::fma::nt_rows(&mut reference, 0, &a, &b, rows, n, k);
+            }
+            for slices in [1usize, 2, 3, 5, 8] {
+                let mut out = vec![0.0f32; rows * n];
+                let tiles_total = n / 2;
+                let per_slice = tiles_total.div_ceil(slices);
+                let real_slices = tiles_total.div_ceil(per_slice);
+                for s in 0..real_slices {
+                    let t0 = s * per_slice;
+                    let t1 = ((s + 1) * per_slice).min(tiles_total);
+                    let j0 = t0 * 2;
+                    let j1 = if s == real_slices - 1 { n } else { t1 * 2 };
+                    // Safety: disjoint column slices, one at a time here.
+                    unsafe {
+                        super::fma::nt_columns(&mut out, 0, &a, &b, rows, n, k, j0, j1);
+                    }
+                }
+                assert_eq!(out, reference, "rows={rows} n={n} k={k} slices={slices}");
+            }
+        }
+    }
 
     #[test]
     fn transpose_f32_batched_matches_naive_reference() {
