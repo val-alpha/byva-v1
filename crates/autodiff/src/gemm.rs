@@ -59,7 +59,7 @@ fn parallel_threads() -> usize {
 }
 
 /// `*mut T` wrapper implementing `Send` for scope-thread tasks that write
-/// provably disjoint elements (see `transpose_f32`).
+/// provably disjoint elements (see `transpose_f32_batched`).
 #[derive(Clone, Copy)]
 struct SendPtr<T>(*mut T);
 unsafe impl<T> Send for SendPtr<T> {}
@@ -72,43 +72,54 @@ impl<T> SendPtr<T> {
     }
 }
 
-/// `out[l, i] = src[i, l]` for one `[m, k]` row-major matrix (`out` is
-/// `[k, m]`). Parallel over 8-row blocks; inside a block the 8x8 float
-/// transpose runs in registers (8 loads, 8 stores, shuffles only).
-fn transpose_f32(out: &mut [f32], src: &[f32], m: usize, k: usize) {
-    if m == 0 || k == 0 {
+/// Batched variant of `transpose_f32`: transposes `batches` independent
+/// `[m, k]` matrices (contiguous in both buffers) inside ONE parallel
+/// region, so the spawn count stays at ~`threads` regardless of the batch
+/// count. Calling the single-matrix version per batch would spawn
+/// `batches x (m/8 / threads)` scope threads, which for the attention
+/// backward shape (64 batches of [128, 32]) measured ~7.8 ms of pure spawn
+/// overhead against ~0.1 ms of actual transposing work.
+fn transpose_f32_batched(out: &mut [f32], src: &[f32], batches: usize, m: usize, k: usize) {
+    if batches == 0 || m == 0 || k == 0 {
         return;
     }
     let src_ptr = SendPtr(src.as_ptr().cast_mut());
     let out_ptr = SendPtr(out.as_mut_ptr());
     let i_blocks = m.div_ceil(8);
+    let total_blocks = batches * i_blocks;
     let threads = parallel_threads().max(1);
-    let per_thread = i_blocks.div_ceil(threads);
+    let per_task = total_blocks.div_ceil(threads);
     std::thread::scope(|scope| {
-        for block_start in (0..i_blocks).step_by(per_thread) {
-            let block_end = (block_start + per_thread).min(i_blocks);
+        for task_start in (0..total_blocks).step_by(per_task) {
+            let task_end = (task_start + per_task).min(total_blocks);
             let (out_ptr, src_ptr) = (out_ptr, src_ptr);
             scope.spawn(move || {
                 // Safety: task writes exactly the out columns
-                // `[8*block_start, 8*block_end)` of every row - element-wise
-                // disjoint from every other task; `src` is read-only.
+                // `[8*ib, 8*ib+8)` of every row of its own batches -
+                // element-wise disjoint from every other task; `src` is
+                // read-only.
                 unsafe {
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        for ib in block_start..block_end {
-                            let i0 = ib * 8;
-                            let i1 = (i0 + 8).min(m);
-                            transpose_block(out_ptr.get(), src_ptr.get(), m, k, i0, i1);
-                        }
-                    }
-                    #[cfg(not(target_arch = "x86_64"))]
-                    {
-                        for ib in block_start..block_end {
-                            let i0 = ib * 8;
-                            let i1 = (i0 + 8).min(m);
+                    for block in task_start..task_end {
+                        let o = block / i_blocks;
+                        let ib = block % i_blocks;
+                        let i0 = ib * 8;
+                        let i1 = (i0 + 8).min(m);
+                        #[cfg(target_arch = "x86_64")]
+                        transpose_block(
+                            out_ptr.get().add(o * k * m),
+                            src_ptr.get().add(o * m * k),
+                            m,
+                            k,
+                            i0,
+                            i1,
+                        );
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            let out_b = out_ptr.get().add(o * k * m);
+                            let src_b = src_ptr.get().add(o * m * k);
                             for i in i0..i1 {
                                 for l in 0..k {
-                                    *out_ptr.get().add(l * m + i) = *src_ptr.get().add(i * k + l);
+                                    *out_b.add(l * m + i) = *src_b.add(i * k + l);
                                 }
                             }
                         }
@@ -651,9 +662,10 @@ pub(super) fn batched_wgrad(
     // win whenever the `a` pass is small next to the FLOPs (m x k x n).
     if m >= 128 {
         let mut at = vec![0.0f32; batches * m * k];
-        for o in 0..batches {
-            transpose_f32(&mut at[o * k * m..], &a[o * m * k..], m, k);
-        }
+        // One parallel region for ALL batches (see `transpose_f32_batched`:
+        // per-batch spawning measured ~7.8 ms of spawn overhead on the
+        // attention backward shape alone).
+        transpose_f32_batched(&mut at, a, batches, m, k);
         return batched_nn(out, &at, g, batches, k, m, n);
     }
     let min_rows = min_rows_for(m * n);
@@ -690,7 +702,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transpose_f32_matches_naive_reference() {
+    fn transpose_f32_batched_matches_naive_reference() {
         // m, k chosen to exercise full 8x8 tiles, edge rows, and edge cols.
         for (m, k) in [
             (16usize, 16usize),
@@ -702,7 +714,7 @@ mod tests {
         ] {
             let src: Vec<f32> = (0..m * k).map(|v| v as f32 * 0.25 - 3.0).collect();
             let mut out = vec![0.0f32; k * m];
-            transpose_f32(&mut out, &src, m, k);
+            transpose_f32_batched(&mut out, &src, 1, m, k);
             for i in 0..m {
                 for l in 0..k {
                     assert_eq!(out[l * m + i], src[i * k + l], "m={m} k={k} i={i} l={l}");

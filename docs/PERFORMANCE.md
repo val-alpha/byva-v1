@@ -383,3 +383,36 @@ AdamW lr 1e-3 wd 1e-2, seed 1, step-1 warmup excluded, p50 over runs).
 - Next candidates: AVX2 causal softmax (attention), packed-panel `nt`
   (6x16 tiles cannot go wider without spills; needs a BLAS-style packed
   micro-kernel), AdamW update fusion, gradient-accumulation copies.
+
+## Trainer probe: per-batch transpose spawn storm fix (D-0022 Rev 2, fourth slice)
+
+Fourth acceleration slice, same TINY protocol (1024 tokens/step, 40 steps,
+AdamW lr 1e-3 wd 1e-2, seed 1, log-every 1, step-1 warmup excluded, p50 over
+runs).
+
+- Plan-vs-measurement (recorded honestly): the profile suspicion entering
+  this slice was "excess thread spawns inside `for_each_chunk_mut`". The
+  chunk arithmetic was re-derived and the suspicion **disproved** - `chunk >=
+  per_thread` already caps the spawn count at ~`available_parallelism()` per
+  call, so no change was made there.
+- Real root cause (isolated with temporary kernel benches on the attention
+  backward shape, 64 batches of [128, 32] x [128, 32]): the tall-`m` wgrad
+  fast path called the single-matrix `transpose_f32` **once per batch**, and
+  each call spawns ~`threads` scope threads of its own - 64 batches x ~4
+  tasks ~= 256 spawns for 1 MB of transposing. Measured: transpose alone
+  7.78 ms, the `nn` kernel it feeds only 0.81 ms, whole `wgrad` op 11.18 ms.
+- Fix: `transpose_f32_batched` transposes ALL batches inside ONE parallel
+  region (~`threads` spawns total, global 8-row-block work split); the
+  single-matrix helper was removed. A/B (same machine state): `wgrad` op
+  11.18 -> 1.45 ms (7.7x); graph-level backward `nt bwd attn scores`
+  12.2-13.9 -> 3.97-4.07 ms (~3.2x).
+- Trainer A/B: AdamW p50 s/step across runs 1.048 / 1.025 / 1.032 (median
+  ~1.032) vs 1.113 entering the slice, i.e. **~7%**. Final train loss
+  4.0092, bit-identical to slices 2 and 3.
+- Numerical parity vs PyTorch (fresh workdir, 40 steps): **PASS** - max abs
+  loss diff 1.141e-05 (gate 5e-03), max abs final weight diff 4.352e-05
+  (gate 1e-03).
+- Gate status (honest record): K6 (>= 2x PyTorch) still **FAIL** (~0.28x,
+  PyTorch p50 0.296-0.299 s/step same session).
+- Next candidates: unchanged from slice 3 (CE `nt` ~150 ms/step, scalar
+  causal softmax, packed-panel GEMM, AdamW fusion).
