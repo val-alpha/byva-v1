@@ -1183,8 +1183,8 @@ impl Graph {
                 let mut ga = vec![0.0f32; m * k];
                 let mut gb = vec![0.0f32; k * n];
                 batched_nn_backward_rows(&mut ga, &mut gb, &gy, a, b, m, k, n);
-                self.acc(inputs[0], &ga)?;
-                self.acc(inputs[1], &gb)?;
+                self.acc_move(inputs[0], ga)?;
+                self.acc_move(inputs[1], gb)?;
             }
             Op::Add => {
                 self.acc(inputs[0], &gy)?;
@@ -1199,13 +1199,13 @@ impl Graph {
                     gx[i] = gy[i] * b[i];
                     gw[i] = gy[i] * a[i];
                 }
-                self.acc(inputs[0], &gx)?;
-                self.acc(inputs[1], &gw)?;
+                self.acc_move(inputs[0], gx)?;
+                self.acc_move(inputs[1], gw)?;
             }
             Op::Sum => {
                 let count = self.node(inputs[0].index())?.value.len();
                 let gx = vec![gy[0]; count];
-                self.acc(inputs[0], &gx)?;
+                self.acc_move(inputs[0], gx)?;
             }
             Op::AddBroadcastRows => {
                 let rows_shape = self.shape(inputs[1])?;
@@ -1215,16 +1215,17 @@ impl Graph {
                     grows[(index_in / cols) % s * cols + index_in % cols] += value;
                 }
                 self.acc(inputs[0], &gy)?;
-                self.acc(inputs[1], &grows)?;
+                self.acc_move(inputs[1], grows)?;
             }
             Op::MulScalar { c } => {
                 let gx: Vec<f32> = gy.iter().map(|&g| g * c).collect();
-                self.acc(inputs[0], &gx)?;
+                self.acc_move(inputs[0], gx)?;
             }
             Op::Reshape => {
-                let in_shape = self.shape(inputs[0])?;
-                let gx = Tensor::from_vec(&in_shape, gy)?.data().to_vec();
-                self.acc(inputs[0], &gx)?;
+                // Reshape is a no-op on flat data, so the taken gradient
+                // buffer IS the input gradient: store it directly (zero
+                // copies) instead of cloning through a temporary Tensor.
+                self.acc_move(inputs[0], gy)?;
             }
             Op::Embed { ids } => {
                 let table_shape = self.shape(inputs[0])?;
@@ -1236,7 +1237,7 @@ impl Graph {
                         gtable[target + offset] += value;
                     }
                 }
-                self.acc(inputs[0], &gtable)?;
+                self.acc_move(inputs[0], gtable)?;
             }
             Op::SliceCols { start, ncols } => {
                 let in_shape = self.shape(inputs[0])?;
@@ -1245,7 +1246,7 @@ impl Graph {
                 for (row, out_row) in gy.chunks(ncols).enumerate() {
                     gx[row * cols + start..row * cols + start + ncols].copy_from_slice(out_row);
                 }
-                self.acc(inputs[0], &gx)?;
+                self.acc_move(inputs[0], gx)?;
             }
             Op::HeadsToRows => {
                 let in_shape = self.shape(inputs[0])?;
@@ -1260,7 +1261,7 @@ impl Graph {
                         }
                     }
                 }
-                self.acc(inputs[0], &gx)?;
+                self.acc_move(inputs[0], gx)?;
             }
             Op::RowsToHeads { heads } => {
                 let in_shape = self.shape(inputs[0])?;
@@ -1276,7 +1277,7 @@ impl Graph {
                         }
                     }
                 }
-                self.acc(inputs[0], &gx)?;
+                self.acc_move(inputs[0], gx)?;
             }
             Op::BatchedMatMulNT => {
                 let a = self.data_ref(inputs[0])?;
@@ -1288,8 +1289,8 @@ impl Graph {
                 let mut ga = vec![0.0f32; batches * m * k];
                 let mut gb = vec![0.0f32; batches * n * k];
                 batched_nt_backward_rows(&mut ga, &mut gb, &gy, a, b, m, n, k);
-                self.acc(inputs[0], &ga)?;
-                self.acc(inputs[1], &gb)?;
+                self.acc_move(inputs[0], ga)?;
+                self.acc_move(inputs[1], gb)?;
             }
             Op::BatchedMatMulNN => {
                 let a = self.data_ref(inputs[0])?;
@@ -1301,8 +1302,8 @@ impl Graph {
                 let mut ga = vec![0.0f32; batches * m * k];
                 let mut gb = vec![0.0f32; batches * k * n];
                 batched_nn_backward_rows(&mut ga, &mut gb, &gy, a, b, m, k, n);
-                self.acc(inputs[0], &ga)?;
-                self.acc(inputs[1], &gb)?;
+                self.acc_move(inputs[0], ga)?;
+                self.acc_move(inputs[1], gb)?;
             }
             Op::CausalSoftMax => {
                 let shape = self.shape(inputs[0])?;
@@ -1331,7 +1332,7 @@ impl Graph {
                         }
                     }
                 }
-                self.acc(inputs[0], &gx)?;
+                self.acc_move(inputs[0], gx)?;
             }
             Op::LayerNorm { eps } => {
                 let x = self.data(inputs[0])?;
@@ -1377,9 +1378,9 @@ impl Graph {
                 }
                 let dgain: Vec<f32> = dgain.iter().map(|&v| v as f32).collect();
                 let dbias: Vec<f32> = dbias.iter().map(|&v| v as f32).collect();
-                self.acc(inputs[0], &gx)?;
-                self.acc(inputs[1], &dgain)?;
-                self.acc(inputs[2], &dbias)?;
+                self.acc_move(inputs[0], gx)?;
+                self.acc_move(inputs[1], dgain)?;
+                self.acc_move(inputs[2], dbias)?;
             }
             Op::Gelu => {
                 let x = self.data_ref(inputs[0])?;
@@ -1403,7 +1404,7 @@ impl Graph {
                         }
                     });
                 }
-                self.acc(inputs[0], &gx)?;
+                self.acc_move(inputs[0], gx)?;
             }
             Op::CrossEntropyTied {
                 targets,
@@ -1420,8 +1421,8 @@ impl Graph {
                     &row_scale,
                     probs.as_ref(),
                 )?;
-                self.acc(inputs[0], &ghidden)?;
-                self.acc(inputs[1], &gtable)?;
+                self.acc_move(inputs[0], ghidden)?;
+                self.acc_move(inputs[1], gtable)?;
             }
             Op::CrossEntropyTiedMasked {
                 targets,
@@ -1442,8 +1443,8 @@ impl Graph {
                         &row_scale,
                         probs.as_ref(),
                     )?;
-                    self.acc(inputs[0], &ghidden)?;
-                    self.acc(inputs[1], &gtable)?;
+                    self.acc_move(inputs[0], ghidden)?;
+                    self.acc_move(inputs[1], gtable)?;
                 }
             }
         }
@@ -1605,28 +1606,50 @@ impl Graph {
             .get_mut(id.index())
             .ok_or(AutodiffError::UnknownNode { index: id.index() })?;
         match &mut node.grad {
-            Some(grad) => {
-                // Elementwise add: every lane depends only on its own input,
-                // so the AVX2 tier is value-identical to the scalar loop.
-                #[cfg(target_arch = "x86_64")]
-                {
-                    if gemm::fma_enabled() && grad.len() == contrib.len() && grad.len() >= 8 {
-                        // Safety: `fma_enabled()` probed `avx2` and `fma`;
-                        // `grad` and `contrib` are equal-length `f32` slices
-                        // and provably disjoint (separate node buffers).
-                        unsafe {
-                            softmax_avx2::add_slices(grad, contrib);
-                        }
-                        return Ok(());
-                    }
-                }
-                for (slot, &value) in grad.iter_mut().zip(contrib) {
-                    *slot += value;
-                }
-            }
+            Some(grad) => Self::add_into(grad, contrib),
             None => node.grad = Some(contrib.to_vec()),
         }
         Ok(())
+    }
+
+    /// Same accumulation as `acc`, but takes ownership of `contrib`: when
+    /// the target has no gradient yet, the buffer is stored as-is (zero
+    /// copies) instead of being cloned. Backward ops that build a fresh
+    /// contribution vector use this to avoid one full-gradient copy per op
+    /// per step.
+    fn acc_move(&mut self, id: NodeId, contrib: Vec<f32>) -> Result<(), AutodiffError> {
+        if contrib.is_empty() {
+            return Ok(());
+        }
+        let node = self
+            .nodes
+            .get_mut(id.index())
+            .ok_or(AutodiffError::UnknownNode { index: id.index() })?;
+        match &mut node.grad {
+            Some(grad) => Self::add_into(grad, &contrib),
+            None => node.grad = Some(contrib),
+        }
+        Ok(())
+    }
+
+    /// Elementwise `grad += contrib`. Every lane depends only on its own
+    /// input, so the AVX2 tier is value-identical to the scalar loop.
+    fn add_into(grad: &mut [f32], contrib: &[f32]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if gemm::fma_enabled() && grad.len() == contrib.len() && grad.len() >= 8 {
+                // Safety: `fma_enabled()` probed `avx2` and `fma`;
+                // `grad` and `contrib` are equal-length `f32` slices and
+                // provably disjoint (separate node buffers).
+                unsafe {
+                    softmax_avx2::add_slices(grad, contrib);
+                }
+                return;
+            }
+        }
+        for (slot, &value) in grad.iter_mut().zip(contrib) {
+            *slot += value;
+        }
     }
 }
 

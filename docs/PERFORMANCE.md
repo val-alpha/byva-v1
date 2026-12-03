@@ -530,3 +530,66 @@ CE forward) - the largest single kernel left (~150 ms/step).
   ~0.30x (PyTorch p50 0.282-0.298 s/step same session).
 - Next candidates: gtable wgrad packed-panel (CE backward), AdamW update
   fusion, remaining elementwise copies (reshape/slice backward).
+
+## Trainer probe: CE-backward profile, nn row-blocking, zero-copy grad accumulation, parallel AdamW (D-0022 Rev 2, eighth slice)
+
+Eighth acceleration slice, same TINY protocol. Three candidates from the
+seventh slice's "next" list, executed measure-first.
+
+- Profiling (temp bench, shape n=1024 / d=256 / vocab=32768): tied-CE
+  backward = **229.1 ms/op** total, of which ghidden
+  (`batched_nn(probs, table)`) = 86.4 ms/op (199 GFLOPS) and gtable
+  (`batched_wgrad(probs, hidden)`) = 151.3 ms/op (114 GFLOPS, tall-m path
+  via transpose + `nn`). AdamW scalar update over the 11,670,016 TINY
+  parameters: **29.38 ms/step**.
+- E1 (gtable via `wgrad_rows` directly, skipping the tall-m transpose path):
+  221.25 ms - **WORSE than the 151+86 split, non-win, reverted**.
+- E2 (gtableT = `nn(hiddenT, probs)` then transpose the 32 MB output):
+  553.71 ms - **far worse, non-win recorded**. The transpose of the huge
+  output dominates; the tall-m path stays.
+- `nn_rows` restructured to a cache-blocking nest
+  `kb -> itb(48-row block) -> jt(16-col tile) -> it(6-row sub-tile)` with
+  `ROW_BLOCK = 48`: the `b[jt]` slice (32 KB) stays L1-resident across the
+  sub-tiles of a row block, the `a` block (96 KB) fits L2. Per-element op
+  order is unchanged, so results are bit-identical (all kernel tests pass).
+  Isolated A/B over ROW_BLOCK 48/96/192 was **machine-noise bound**
+  (ghidden 71-102 ms, gtable 122-146 ms across all settings), so the honest
+  claim is modest: gtable possibly ~151 -> ~130 ms/op median (~1.15x),
+  ghidden neutral within noise. The nest is kept (structurally better, same
+  bits); an end-to-end trainer A/B is the real verdict below.
+- Zero-copy grad accumulation: new `Graph::acc_move(node, contrib)` - when a
+  node's grad is still `None` the contribution Vec is **moved** into the slot
+  (zero copies); when a second contribution arrives it falls back to the
+  existing AVX2 `add_into`. All call sites that produce a fresh `Vec` per
+  backward were converted (matmul/attention/softmax/layernorm/gelu/embed/
+  CE backward, ~20 sites). Reshape backward is now a pure move
+  (`acc_move(inputs[0], gy)`) with the old `Tensor::from_vec(..).to_vec()`
+  clone deleted. Honest calibration: a 1 MB copy measured 0.042 ms, so this
+  trims bookkeeping overhead rather than moving the needle alone; it also
+  removes the clone from the largest grads (e.g. gtable, 32 MB).
+- Parallel AdamW: `AdamW::step` now partitions the flat p/g/m/v vectors into
+  one chunk per thread (`std::thread::scope`, threshold
+  `threads > 1 && len >= 262_144`). Each element's update depends only on
+  its own state, so chunking cannot change results; `decay` is hoisted out
+  of the loop (loop-invariant f32, same value). Isolated A/B over the 11.67M
+  TINY parameters: **29.38 -> 7.60 ms/op = 3.9x** (~22 ms/step saved).
+- Trainer A/B (AdamW p50, 3 fresh runs): 0.780 / 0.831 / 0.803, median
+  **0.803** vs 0.891 entering the slice = **-10%**. Campaign total:
+  1.184 (slice 2) -> 0.803 = **-32%**.
+- Numerical parity vs PyTorch (fresh workdir, 40 steps): **PASS** - max abs
+  loss diff 1.101e-05 (gate 5e-03), max abs final weight diff 4.554e-05
+  (gate 1e-03), identical to the seventh slice - every change in this slice
+  is bit-identical by construction. Final train loss 4.0092.
+- New tests: `adamw_parallel_step_matches_serial_reference_bitwise`
+  (300k elements, 2 steps, params/m/v compared bit-for-bit against a serial
+  replication of the formula in the test) and
+  `adamw_update_slice_is_chunk_invariant` (odd 3-way chunk split of a
+  100,003-element vector vs the whole-vector pass, bitwise).
+- Gate status (honest record): K6 (>= 2x PyTorch) still **FAIL**, now at
+  ~0.33x (Rust p50 0.803 vs PyTorch p50 0.289-0.296 s/step same session).
+  The remaining time is dominated by the tied-CE pair (ghidden nn + gtable
+  wgrad, ~85 + ~130 ms/step after this slice) - the gtable kernel is still
+  ~3x above its FMA roofline estimate (~38 ms) and needs a BLAS-style packed
+  panel; that is the next candidate, alongside a longer-horizon measure of
+  whether the nn row-blocking shows up once trainer-level noise is averaged
+  over more steps.

@@ -272,10 +272,18 @@ mod fma {
     /// `c[i, j] = sum_l a[i, l] * b[l, j]` for `rows` batch-local rows,
     /// written into `c` starting at row `c_row_base`. 6x16 register tiles (12
     /// ymm accumulators) keep the FMA:load ratio near the 2-FMA/cycle roof:
-    /// per `l`, 2 `b` loads + 6 broadcasts feed 12 FMAs. k-blocking (KB) keeps
-    /// one `B` block L2-resident; output tiles are read-modify-written once
-    /// per block. Edge rows/columns fall back to a scalar sweep with the same
-    /// RMW semantics.
+    /// per `l`, 2 `b` loads + 6 broadcasts feed 12 FMAs. Loop nest is
+    /// `k-block -> 48-row block -> column tile -> row tile`: k-blocking (KB)
+    /// keeps one `B` block L2-resident, and the 48-row block makes the
+    /// `B[jt]` column slice (KB x 16 x 4 B = 32 KB) L1-resident across the 8
+    /// row tiles of the block while the `a` row block (48 x KB x 4 B =
+    /// 96 KB) stays L2-resident across the column sweep - both operands
+    /// stream from L3/DRAM ~once. Output tiles are read-modify-written once
+    /// per k-block. Edge rows/columns fall back to a scalar sweep with the
+    /// same RMW semantics. The loop reordering does not change any output
+    /// element's accumulation order (k-blocks and in-block `l` sweeps are
+    /// in the same sequence), so results are bit-identical to the previous
+    /// row-tile-outer nest.
     ///
     /// Safety: the process probe must have confirmed `avx2` and `fma`.
     #[target_feature(enable = "avx2", enable = "fma")]
@@ -295,44 +303,50 @@ mod fma {
             let c_ptr = c.as_mut_ptr();
             let rows6 = rows - rows % 6;
             let n16 = n - n % 16;
+            const ROW_BLOCK: usize = 48; // row tiles; multiple of 6
             let mut kb = 0;
             while kb < k {
                 let k_end = KB.min(k - kb);
                 let rmw = kb != 0;
-                let mut it = 0;
-                while it < rows6 {
+                let mut itb = 0;
+                while itb < rows6 {
+                    let ib_end = (itb + ROW_BLOCK).min(rows6);
                     let mut jt = 0;
                     while jt < n16 {
-                        let mut acc = [[_mm256_setzero_ps(); 2]; 6];
-                        for l in kb..kb + k_end {
-                            let bv0 = _mm256_loadu_ps(b_ptr.add(l * n + jt));
-                            let bv1 = _mm256_loadu_ps(b_ptr.add(l * n + jt + 8));
+                        let mut it = itb;
+                        while it < ib_end {
+                            let mut acc = [[_mm256_setzero_ps(); 2]; 6];
+                            for l in kb..kb + k_end {
+                                let bv0 = _mm256_loadu_ps(b_ptr.add(l * n + jt));
+                                let bv1 = _mm256_loadu_ps(b_ptr.add(l * n + jt + 8));
+                                for r in 0..6 {
+                                    let av = _mm256_set1_ps(*a_ptr.add((it + r) * k + l));
+                                    acc[r][0] = _mm256_fmadd_ps(av, bv0, acc[r][0]);
+                                    acc[r][1] = _mm256_fmadd_ps(av, bv1, acc[r][1]);
+                                }
+                            }
                             for r in 0..6 {
-                                let av = _mm256_set1_ps(*a_ptr.add((it + r) * k + l));
-                                acc[r][0] = _mm256_fmadd_ps(av, bv0, acc[r][0]);
-                                acc[r][1] = _mm256_fmadd_ps(av, bv1, acc[r][1]);
+                                let slot0 = c_ptr.add((c_row_base + it + r) * n + jt);
+                                let slot1 = c_ptr.add((c_row_base + it + r) * n + jt + 8);
+                                if rmw {
+                                    _mm256_storeu_ps(
+                                        slot0,
+                                        _mm256_add_ps(_mm256_loadu_ps(slot0), acc[r][0]),
+                                    );
+                                    _mm256_storeu_ps(
+                                        slot1,
+                                        _mm256_add_ps(_mm256_loadu_ps(slot1), acc[r][1]),
+                                    );
+                                } else {
+                                    _mm256_storeu_ps(slot0, acc[r][0]);
+                                    _mm256_storeu_ps(slot1, acc[r][1]);
+                                }
                             }
-                        }
-                        for r in 0..6 {
-                            let slot0 = c_ptr.add((c_row_base + it + r) * n + jt);
-                            let slot1 = c_ptr.add((c_row_base + it + r) * n + jt + 8);
-                            if rmw {
-                                _mm256_storeu_ps(
-                                    slot0,
-                                    _mm256_add_ps(_mm256_loadu_ps(slot0), acc[r][0]),
-                                );
-                                _mm256_storeu_ps(
-                                    slot1,
-                                    _mm256_add_ps(_mm256_loadu_ps(slot1), acc[r][1]),
-                                );
-                            } else {
-                                _mm256_storeu_ps(slot0, acc[r][0]);
-                                _mm256_storeu_ps(slot1, acc[r][1]);
-                            }
+                            it += 6;
                         }
                         jt += 16;
                     }
-                    it += 6;
+                    itb += ROW_BLOCK;
                 }
                 // Edge region: everything the full tiles did not cover.
                 for i in 0..rows {
