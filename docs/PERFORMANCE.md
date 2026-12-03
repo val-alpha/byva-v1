@@ -593,3 +593,52 @@ seventh slice's "next" list, executed measure-first.
   panel; that is the next candidate, alongside a longer-horizon measure of
   whether the nn row-blocking shows up once trainer-level noise is averaged
   over more steps.
+
+## Trainer probe: gtable wgrad packed-panel + NT-store transpose - both non-wins (D-0022 Rev 2, ninth slice)
+
+Ninth acceleration slice, same TINY protocol. Target: the CE-backward gtable
+wgrad (tall-m path = 128 MB transpose + `nn`, measured ~75-127 ms/op across
+runs, median ~88), still ~3x above its FMA-roofline estimate (~38 ms).
+Measure-first; both candidates LOST and were reverted - recorded per D-0008
+so the candidate is closed with data.
+
+- Baseline decomposition (temp bench, m=1024 / k=32768 / n=256): full
+  tall-m `batched_wgrad` = 73.5-127.4 ms/op (median ~88 across 4 runs;
+  sandbox noise +-30% at this scale), transpose alone = 26.0-33.2 ms/op,
+  `nn` alone (rows=32768, k=1024, n=256) = 45.3-71.1 ms/op (median ~47 =
+  ~366 GFLOPS). Analysis: the `nn` kernel's 6x2 tile issues 12 FMAs per
+  6-cycle window = 2 FMA/cycle/core, i.e. it already saturates the FMA
+  ports (~448 GFLOPS 4-thread ceiling); the measured 366 is ~82% of that.
+  The kernel is compute-port bound, not memory bound - a wider register
+  tile cannot exceed the same 2-FMA/cycle ceiling on AVX2 (16 ymm), so the
+  remaining headroom on `nn` is ~18% at most.
+- E3 (packed-panel wgrad: pack a [panel, m] slice of `a^T` straight from
+  the strided source per 48/126/252/504/1008-row output panel, skipping
+  the 128 MB `at` materialization): best panel sizes 48/252 measured
+  76.8-102.3 ms/op (median ~87) vs full-path 73.5-127.4 (median ~88) in
+  interleaved runs - a **wash within noise**; the strided ~192 B-per-row
+  source reads cost as much as the transpose they avoid. Larger panels
+  (504/1008) lose badly (116-170 ms). **Non-win, reverted.**
+- E4 (non-temporal `_mm256_stream_ps` stores in `transpose_block` for
+  huge outputs, saving the 128 MB store RFO): transpose 26-33 -> **118
+  ms/op** - far WORSE. The two 32 B halves of each 64 B `at` line are
+  written by different 8-row bands ~4 KB of intervening stores apart, so
+  write-combining fails and partial-line NT evictions cost more than the
+  RFO they save. **Non-win, reverted.**
+- Determinism finding (pre-existing, now documented): the tall-m gtable
+  result depends on where `for_each_chunk_mut` chunk boundaries fall -
+  rows in a chunk's last `rows % 6` slots take the scalar edge sweep,
+  whose sequential rounding differs from the FMA tile (max abs diff
+  measured 9.9e-5, 1420/8.4M elements for a 8192-row chunk boundary with
+  4 threads). Same machine + thread count -> same bits (all parity runs
+  are reproducible), but bits can differ across thread counts. The
+  packed-panel experiment (fixed 48-row panels) would actually remove
+  this dependence, but since it is not a speed win the old path stays;
+  fixing determinism across thread counts remains open future work (it
+  changes bits).
+- Gate status (honest record): K6 (>= 2x PyTorch) unchanged at ~0.33x;
+  trainer p50 stays 0.803 s/step. The tied-CE pair is now measured to be
+  near its structural floor with the current micro-kernel; the next
+  meaningful lever would be a fundamentally different GEMM structure
+  (e.g. larger register tiles needing AVX-512, or fusing the CE backward
+  scale/shift into `nn`), or acceleration elsewhere in the step profile.
