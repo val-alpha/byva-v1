@@ -917,33 +917,42 @@ impl Graph {
         let (batches, seq) = (shape[0], shape[1]);
         let x_data = self.data(x)?;
         let mut out = vec![0.0f32; batches * seq * seq];
-        for o in 0..batches {
-            for i in 0..seq {
-                let base = (o * seq + i) * seq;
-                let row = &x_data[base..base + seq];
-                let mut max = f32::NEG_INFINITY;
-                for &value in &row[..=i] {
-                    if value > max {
-                        max = value;
+        // Rows are mutually independent (each row reads only its own prefix),
+        // so the row loop can be chunk-parallel without changing any value;
+        // the AVX2 tier swaps `f32::exp` for the degree-5 polynomial inside
+        // the usual tolerance gates.
+        let fast = cfg!(target_arch = "x86_64") && gemm::fma_enabled();
+        for_each_chunk_mut(&mut out, seq, |start, chunk| {
+            let first_row = start / seq;
+            for (r, out_row) in chunk.chunks_mut(seq).enumerate() {
+                let row = first_row + r;
+                let i = row % seq;
+                let prefix = i + 1;
+                let src = &x_data[row * seq..row * seq + seq];
+                if fast {
+                    // Safety: `fast` is only set when `fma_enabled()` probed
+                    // `avx2` and `fma`; `src`/`out_row` are disjoint rows.
+                    unsafe { softmax_avx2::causal_softmax_prefix(out_row, src, prefix) };
+                } else {
+                    let mut max = f32::NEG_INFINITY;
+                    for &value in &src[..prefix] {
+                        if value > max {
+                            max = value;
+                        }
                     }
-                }
-                let mut total = 0.0f64;
-                let out_row = &mut out[base..base + seq];
-                for (j, slot) in out_row.iter_mut().enumerate() {
-                    if j > i {
-                        *slot = 0.0;
-                    } else {
-                        let e = f32::exp(row[j] - max);
+                    let mut total = 0.0f64;
+                    for (j, slot) in out_row[..prefix].iter_mut().enumerate() {
+                        let e = f32::exp(src[j] - max);
                         *slot = e;
                         total += f64::from(e);
                     }
-                }
-                let inverse = 1.0 / total as f32;
-                for slot in out_row[..=i].iter_mut() {
-                    *slot *= inverse;
+                    let inverse = 1.0 / total as f32;
+                    for slot in out_row[..prefix].iter_mut() {
+                        *slot *= inverse;
+                    }
                 }
             }
-        }
+        });
         self.push_output(Op::CausalSoftMax, vec![x], &shape, out)
     }
 
@@ -1291,6 +1300,12 @@ impl Graph {
                 let (batches, seq) = (shape[0], shape[1]);
                 let y = self.data(NodeId { index })?;
                 let mut gx = vec![0.0f32; batches * seq * seq];
+                // Measured non-win (kept as a record): AVX2-izing and row-
+                // parallelizing this backward did not improve the trainer -
+                // the op's cost is dominated by graph overhead (the gx
+                // allocation, the grad-accumulate copy, the Sum backward
+                // fill), ~6 ns/element regardless of tier or parallelism.
+                // The scalar loop stays.
                 for o in 0..batches {
                     for i in 0..seq {
                         let base = (o * seq + i) * seq;
@@ -1785,6 +1800,60 @@ mod softmax_avx2 {
                 sum += f64::from(e);
             }
             (max, sum)
+        }
+    }
+
+    /// Causal-softmax forward for one row: `dst[..prefix]` becomes the
+    /// softmax of `src[..prefix]`; elements at or beyond `prefix` are left
+    /// untouched (the caller zero-fills them). Same numeric shape as
+    /// `softmax_row`: pure-selection max, `exp8` exponentials, 8-lane tree
+    /// partials folded into an f64 sum.
+    ///
+    /// Safety: the process probe must have confirmed `avx2` and `fma`;
+    /// `prefix >= 1`; `src` and `dst` are disjoint `seq`-long rows.
+    pub(super) unsafe fn causal_softmax_prefix(dst: &mut [f32], src: &[f32], prefix: usize) {
+        // Safety: guaranteed by the caller contract.
+        unsafe {
+            let vec_end = prefix - prefix % 8;
+            let mut maxv = _mm256_set1_ps(f32::NEG_INFINITY);
+            let mut i = 0;
+            while i < vec_end {
+                maxv = _mm256_max_ps(maxv, _mm256_loadu_ps(src.as_ptr().add(i)));
+                i += 8;
+            }
+            let mut max = hmax_ps(maxv);
+            for &v in &src[vec_end..prefix] {
+                if v > max {
+                    max = v;
+                }
+            }
+            let vmax = _mm256_set1_ps(max);
+            let src_ptr = src.as_ptr();
+            let dst_ptr = dst.as_mut_ptr();
+            let mut sum = 0.0f64;
+            i = 0;
+            while i < vec_end {
+                let ve = exp8(_mm256_sub_ps(_mm256_loadu_ps(src_ptr.add(i)), vmax));
+                _mm256_storeu_ps(dst_ptr.add(i), ve);
+                sum += f64::from(hsum_ps(ve));
+                i += 8;
+            }
+            for (slot, &v) in dst[vec_end..prefix].iter_mut().zip(&src[vec_end..prefix]) {
+                let e = f32::exp(v - max);
+                *slot = e;
+                sum += f64::from(e);
+            }
+            let inverse = 1.0 / sum as f32;
+            let vinverse = _mm256_set1_ps(inverse);
+            i = 0;
+            while i < vec_end {
+                let scaled = _mm256_mul_ps(_mm256_loadu_ps(dst_ptr.add(i)), vinverse);
+                _mm256_storeu_ps(dst_ptr.add(i), scaled);
+                i += 8;
+            }
+            for slot in &mut dst[vec_end..prefix] {
+                *slot *= inverse;
+            }
         }
     }
 }
@@ -2300,6 +2369,111 @@ mod tests {
             g.value(y).unwrap_or_else(|e| panic!("{e}")).data(),
             &[19.0, 22.0, 43.0, 50.0]
         );
+    }
+
+    /// Scalar reference for one causal-softmax row (the SIMD-off code path).
+    fn causal_softmax_row_reference(src: &[f32], prefix: usize) -> Vec<f32> {
+        let mut max = f32::NEG_INFINITY;
+        for &value in &src[..prefix] {
+            if value > max {
+                max = value;
+            }
+        }
+        let mut total = 0.0f64;
+        let mut row = vec![0.0f32; src.len()];
+        for (j, slot) in row[..prefix].iter_mut().enumerate() {
+            let e = f32::exp(src[j] - max);
+            *slot = e;
+            total += f64::from(e);
+        }
+        let inverse = 1.0 / total as f32;
+        for slot in row[..prefix].iter_mut() {
+            *slot *= inverse;
+        }
+        row
+    }
+
+    #[test]
+    fn causal_softmax_matches_scalar_reference_all_tiers() {
+        // Sequence lengths around every vector boundary; deterministic data.
+        for seq in [3usize, 7, 8, 9, 16, 17, 64, 127, 128] {
+            let batches = 2;
+            let src: Vec<f32> = (0..batches * seq * seq)
+                .map(|i| ((i * 7919) % 1013) as f32 / 506.5 - 1.0)
+                .collect();
+            let mut g = Graph::new();
+            let x = ids(&mut g, &[&[batches, seq, seq]], std::slice::from_ref(&src));
+            let y = g.causal_softmax(x[0]).unwrap_or_else(|e| panic!("{e}"));
+            let out = g.value(y).unwrap_or_else(|e| panic!("{e}")).data().to_vec();
+            for b in 0..batches {
+                for i in 0..seq {
+                    let base = (b * seq + i) * seq;
+                    let want = causal_softmax_row_reference(&src[base..base + seq], i + 1);
+                    for (j, (got, expected)) in out[base..base + seq].iter().zip(&want).enumerate()
+                    {
+                        if gemm::fma_enabled() {
+                            assert!(
+                                (got - expected).abs() < 1e-4,
+                                "seq={seq} row={i} j={j}: {got} vs {expected}"
+                            );
+                        } else {
+                            assert_eq!(got, expected, "seq={seq} row={i} j={j}");
+                        }
+                        // Masked positions are exactly zero on every tier.
+                        if j > i {
+                            assert_eq!(*got, 0.0, "seq={seq} row={i} j={j} mask");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn causal_softmax_backward_matches_scalar_reference_all_tiers() {
+        for seq in [3usize, 8, 9, 17, 128] {
+            let batches = 2;
+            let src: Vec<f32> = (0..batches * seq * seq)
+                .map(|i| ((i * 7919) % 1013) as f32 / 506.5 - 1.0)
+                .collect();
+            let mut g = Graph::new();
+            let x = ids(&mut g, &[&[batches, seq, seq]], std::slice::from_ref(&src));
+            let y = g.causal_softmax(x[0]).unwrap_or_else(|e| panic!("{e}"));
+            let loss = g.sum(y).unwrap_or_else(|e| panic!("{e}"));
+            g.backward(loss).unwrap_or_else(|e| panic!("{e}"));
+            let gx = g
+                .grad(x[0])
+                .unwrap_or_else(|e| panic!("{e}"))
+                .unwrap_or_default();
+            // Reference: gy = 1 everywhere, y = forward value.
+            let y_ref = g.value(y).unwrap_or_else(|e| panic!("{e}")).data().to_vec();
+            for b in 0..batches {
+                for i in 0..seq {
+                    let base = (b * seq + i) * seq;
+                    let prefix = i + 1;
+                    let mut dot = 0.0f64;
+                    for j in 0..prefix {
+                        dot += f64::from(y_ref[base + j]);
+                    }
+                    let dot = dot as f32;
+                    for j in 0..prefix {
+                        let expected = y_ref[base + j] * (1.0 - dot);
+                        let got = gx[base + j];
+                        if gemm::fma_enabled() {
+                            assert!(
+                                (got - expected).abs() < 1e-4,
+                                "seq={seq} row={i} j={j}: {got} vs {expected}"
+                            );
+                        } else {
+                            assert_eq!(got, expected, "seq={seq} row={i} j={j}");
+                        }
+                    }
+                    for j in prefix..seq {
+                        assert_eq!(gx[base + j], 0.0, "seq={seq} row={i} j={j} mask");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

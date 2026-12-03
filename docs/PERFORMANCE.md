@@ -416,3 +416,42 @@ runs).
   PyTorch p50 0.296-0.299 s/step same session).
 - Next candidates: unchanged from slice 3 (CE `nt` ~150 ms/step, scalar
   causal softmax, packed-panel GEMM, AdamW fusion).
+
+## Trainer probe: causal-softmax forward parallelization (D-0022 Rev 2, fifth slice)
+
+Fifth acceleration slice, same TINY protocol (1024 tokens/step, 40 steps,
+AdamW lr 1e-3 wd 1e-2, seed 1, log-every 1, step-1 warmup excluded, p50 over
+runs).
+
+- Change: `causal_softmax` forward was a single-threaded scalar sweep over
+  every causal prefix. Rows are mutually independent, so the row loop is now
+  chunk-parallel (`for_each_chunk_mut`, value-identical by construction) and
+  the prefix exponentials run through the proven `exp8` polynomial behind the
+  usual `fma_enabled()` tier gate (new kernel `causal_softmax_prefix`).
+- Isolated A/B (64 x [128, 128]): forward ~11.4 -> ~3.0 ms (3.7x). Win
+  decomposition (honest): rerunning the scalar branch under the new parallel
+  loop gives the same ~2.5-3.0 ms - the old cost was **single-threadedness**,
+  not the scalar `exp` sweep.
+- Measured NON-win (reverted, kept as a record): AVX2-izing and row-
+  parallelizing the backward (dot + elementwise) did not improve anything -
+  a scaling probe (8..64 batches, 128..512 seq) shows the backward cost is
+  ~6 ns/element regardless of tier or parallelism, i.e. dominated by graph
+  overhead (the `gx` allocation, the grad-accumulate copy, the Sum backward
+  fill), not the softmax math. The scalar serial backward loop stays.
+- Trainer A/B: p50 across runs 1.022 / 1.039 / 1.032 (median 1.032) vs
+  1.032 entering the slice - the ~3% expected step saving is inside the
+  +/-10% machine noise and does NOT show at trainer level. Final train loss
+  4.0092, bit-identical.
+- Numerical parity vs PyTorch (fresh workdir, 40 steps): **PASS** - max abs
+  loss diff 1.341e-05 (gate 5e-03), max abs final weight diff 4.976e-05
+  (gate 1e-03). New tier-aware tests pin causal-softmax forward/backward
+  against the scalar reference on vector-boundary sizes (exact when the
+  tier is off).
+- Gate status (honest record): K6 (>= 2x PyTorch) still **FAIL** (~0.29x,
+  PyTorch p50 0.296-0.311 s/step same session).
+- Next candidates, re-ranked by the backward-overhead finding: (1) graph
+  overhead - measure the allocation/acc/reshape-copy share directly (the
+  unaccounted ~68 ms/layer between per-op sums and the 103 ms layer
+  backward), then AVX2 the grad-accumulate + kill redundant copies;
+  (2) packed-panel CE `nt` (~150 ms/step, largest single kernel);
+  (3) AdamW update fusion.
