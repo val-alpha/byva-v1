@@ -6,7 +6,8 @@ design below with the decision rule agreed before running. Result: arm B
 (bf16 probs) is **7.1% slower p50 and loses in 5/5 interleaved pairs**; parity
 observations are recorded in `docs/PERFORMANCE.md` ("Trainer probe: bf16 probs
 A/B"). Per decision-rule branch 3 the non-win is recorded and Path P is
-stopped; Path F (fused tied-CE) remains the only remaining route toward K6.
+stopped; Path F (fused tied-CE) remains the only remaining route toward K6
+(see `docs/PATH_F_FUSED_CE_PROPOSAL.md` for the design and experiment plan).
 Original proposal text follows, unchanged, for the record.
 Decisions required: D-0008 (failing-gate discipline / documented exception),
 D-0022 Rev 2 (CPU trainer acceleration campaign, K6 gate).

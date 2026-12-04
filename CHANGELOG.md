@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `docs/PATH_F_FUSED_CE_PROPOSAL.md` — design + experiment plan for the fused
+  tied-CE backward (column-partitioned, cache-resident; variants F1/F2/F3,
+  binding determinism requirements, and a decision rule agreed before
+  running). Path F is the only remaining route toward the K6 throughput gate
+  after the bf16 probs non-win.
 - `BYVA_TRAIN_BF16_PROBS=1` experiment flag (default OFF): stores the tied-CE
   probability cache as bf16 with inline widening in the GEMM kernels, plus
   `training/bench_bf16_ab.py` — an interleaved A/B harness (f32 vs bf16,
