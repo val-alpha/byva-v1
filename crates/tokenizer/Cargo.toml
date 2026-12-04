@@ -5,6 +5,7 @@ description = "Deterministic byte-level BPE tokenizer for BYVA"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+license.workspace = true
 
 [dependencies]
 thiserror.workspace = true

@@ -71,7 +71,7 @@ impl ModelConfig {
                 self.vocab, self.d_model, self.n_layers, self.n_heads, self.ffn, self.seq_len
             )));
         }
-        if self.d_model % self.n_heads != 0 {
+        if !self.d_model.is_multiple_of(self.n_heads) {
             return Err(invalid(format!(
                 "d_model {} must divide evenly across n_heads {}",
                 self.d_model, self.n_heads
@@ -198,7 +198,7 @@ fn default_mixture_band() -> f64 {
 impl TrainConfig {
     /// Batch size implied by the K4 token budget (constant every step).
     pub fn batch_size(&self) -> Result<usize, TrainerError> {
-        if self.token_budget % self.model.seq_len != 0 {
+        if !self.token_budget.is_multiple_of(self.model.seq_len) {
             return Err(TrainerError::ConfigInvalid {
                 reason: format!(
                     "token_budget {} must be a multiple of seq_len {}",
@@ -253,13 +253,13 @@ impl TrainConfig {
         if self.eval_rows == 0 {
             return Err(invalid("eval_rows must be positive".to_string()));
         }
-        if let Some(clip_norm) = self.clip_norm {
-            if clip_norm <= 0.0 {
-                return Err(invalid(format!(
-                    "clip_norm must be positive when set, found {}",
-                    clip_norm
-                )));
-            }
+        if let Some(clip_norm) = self.clip_norm
+            && clip_norm <= 0.0
+        {
+            return Err(invalid(format!(
+                "clip_norm must be positive when set, found {}",
+                clip_norm
+            )));
         }
         if self.eps <= 0.0 {
             return Err(invalid(format!("eps must be positive, found {}", self.eps)));

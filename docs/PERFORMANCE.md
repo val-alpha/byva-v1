@@ -234,3 +234,498 @@ Gate results (D-0022/K6, honest record):
   non-default flag; re-evaluation deferred to a larger-batch/corpus setting.
 - p99 step latency recorded above (3.401 s AdamW / 3.276 s SignTrust) next to
   the means, per the K6 latency discipline row.
+
+## Trainer axpy kernels: AVX2 widening (D-0022 Rev 2, first slice)
+
+- Date: 2026-12-02. Toolchain: rustc 1.100.0 release; same sandbox
+  (Xeon 6985P-C, 5 cores) as the R5 baseline above.
+- Scope: the elementwise `slot += s * row` axpy inner loops of the
+  batched matmul forward/backward kernels and the tied-CE backward now
+  dispatch to an AVX2 path (`axpy_row`) when the CPU supports `avx2`;
+  `BYVA_TRAIN_SIMD=0` forces the scalar path for A/B runs. The AVX2 path
+  uses separate mul+add (no FMA) with 1:1 lane mapping, so accumulation
+  order and per-op rounding are unchanged: results are bit-identical to
+  the scalar path by construction, and `dot_f32` reduction kernels stay
+  scalar (wider reductions would change rounding order).
+- Protocol: TINY, 1024 tokens/step, 40 steps, AdamW lr 1e-3 wd 1e-2,
+  seed 1, log-every 1 (step-1 warmup excluded from samples).
+- Bit-identity verification: the scalar and AVX2 runs produced
+  **identical loss histories for all 40 steps** and the final
+  checkpoints match with **max abs weight diff 0.0**. Unit tests pin the
+  AVX2-vs-scalar bit identity across sizes 1..1000 and the kernel against
+  a naive sequential reference.
+
+| Trainer | mean s/step | p50 | p99 |
+|---|---|---|---|
+| ne2410 scalar (BYVA_TRAIN_SIMD=0) | **2.791** | 2.754 | 3.018 |
+| ne2410 AVX2 axpy (default) | **2.399** | 2.406 | 2.529 |
+| PyTorch reference (same session) | 0.317 | - | - |
+
+Gate results (honest record):
+
+- AVX2 axpy slice: **1.16x** over the scalar path on mean step time — a
+  real but modest gain; the K6 throughput gate (>= 2x PyTorch) remains
+  **FAIL** at **0.13x** (7.6x slower). The remaining gap is dominated by
+  memory-bound transfer at these tile sizes, the scalar dot-form
+  reductions, and MKL's AVX-512 dispatch.
+- Follow-up candidates (recorded, not started): FMA accumulation
+  (requires a tolerance-based parity decision, breaks bit-identity with
+  the scalar path), SIMD dot-form reductions (same constraint),
+  elementwise kernel widening (gelu/softmax/layer-norm backward).
+
+## Trainer GEMM tier: register-blocked AVX2+FMA + blocked tied-CE (D-0022 Rev 2, second slice)
+
+- Date: 2026-12-03. Toolchain: rustc 1.100.0 release; same sandbox
+  (Xeon 6985P-C, 5 cores, AVX2+FMA).
+- Scope, two escalations stacked:
+  1. **Blocked tied-CE fast path**: the vocab table streams once per
+     128-row block instead of once per row, and the forward exponentials
+     are cached (`probs`, capped at 512 MiB) for reuse by the backward.
+     Forward and `ghidden` stay bit-identical to the streaming path by
+     construction; `gtable` picks up a small documented rounding
+     difference (probabilities come from the forward sweep instead of a
+     dot-product recompute). The cache is bounded and `BYVA_TRAIN_SIMD=0`
+     restores the full legacy path.
+  2. **`gemm` FMA tier**: register-tiled AVX2+FMA kernels
+     (`nn` / `nt` / `wgrad`) with fixed output partitions and
+     register-private accumulators, wired under every dense op and the
+     CE forward/backward. `BYVA_TRAIN_FMA=0` keeps the bit-identical
+     axpy tier; `BYVA_TRAIN_SIMD=0` forces scalar everywhere. FMA
+     reorders the reduction, so this tier is deterministic and
+     thread-count independent but NOT bit-identical to the legacy path;
+     tests switch to tolerance asserts when the tier is active.
+- Kernel notes: `nt` vectorizes over the contiguous `k` dimension with
+  8-lane accumulators and a fixed horizontal-sum tree (the naive
+  column-vectorized form is incorrect for row-major `b`); `nn` uses
+  512-wide k-blocking with read-modify-write output tiles; `wgrad` is a
+  pure outer-product register tile. Kernel tests exercise full tiles,
+  scalar edge tiles, and `k` above the block width.
+- Protocol: TINY, 1024 tokens/step, 40 steps, AdamW lr 1e-3 wd 1e-2,
+  seed 1, log-every 1 (step-1 warmup excluded from samples).
+
+| Trainer | p50 s/step | vs legacy scalar |
+|---|---|---|
+| scalar (BYVA_TRAIN_SIMD=0) | 2.707 | 1.00x |
+| blocked-CE axpy tier (previous slice) | 2.020 | 1.34x |
+| **blocked-CE + FMA tier (default)** | **1.184** | **2.29x** |
+| PyTorch reference (same session) | 0.300 | - |
+
+- Numerical parity vs PyTorch (fresh, 40 steps, FMA tier active):
+  **PASS** — max abs loss diff 3.8e-06 (gate 5e-03), max abs final
+  weight diff 6.5e-05 (gate 1e-03). Both Rust tiers also agree with each
+  other to the printed loss precision (final step loss 4.0092).
+- Gate status (honest record): the K6 throughput gate (>= 2x PyTorch)
+  remains **FAIL** at **0.25x** (3.9x slower than PyTorch's 0.300
+  s/step). Isolation probe at the FMA tier: attention+ffn ≈ 0.394
+  s/step (3-layer delta), CE + overhead ≈ 0.656 s/step. The remaining
+  gap is GEMM efficiency: the kernels sustain roughly ~60 GFLOPS versus
+  MKL's near-peak ~200+ GFLOPS on this CPU; the scalar `exp` sweep over
+  the 33.5M cached probabilities is the other known cost.
+- Next candidates (recorded, not started): packed register-blocked GEMM
+  panels (6x16 form, 4-deep k unroll), vectorized AVX2 `exp` for the CE
+  softmax sweep, vectorized max/sum scans.
+
+## Trainer GEMM tier round 2: AVX2 softmax/erf + wgrad reshape (D-0022 Rev 2, third slice)
+
+Third acceleration slice, same TINY protocol (1024 tokens/step, 40 steps,
+AdamW lr 1e-3 wd 1e-2, seed 1, step-1 warmup excluded, p50 over runs).
+
+- `softmax_avx2` (CE): the 33.5M-probability sweep now runs a degree-5
+  AVX2 `exp` (XNNPACK `rr2`-style reduction, constants from the published
+  polynomial; max rel err ~1.7e-7) with vectorized max scans and 8-lane
+  tree partials folded into the f64 sum. Replaces the scalar `f32::exp`
+  sweep (previously measured ~113 ms/step in isolation).
+- CE kernels widened to 6x16 register tiles (`nn_rows`, `nt_rows`,
+  `wgrad_rows`); the scalar fallback tile was removed. `nt` vectorizes
+  over `k` (the row-major-`b`-column form is incorrect, caught by test).
+- `gelu_avx2`: exact-erf GELU forward/backward elementwise kernels
+  (Abramowitz & Stegun 7.1.26 erf, abs err <= 1.5e-7; `exp(-x^2)` reuses
+  the degree-5 `exp8`). Measured in isolation through the public graph
+  API: scalar f64-erf path 33 ms/step (4 layers) -> 18 ms/step vectorized.
+  The earlier "GELU dominates" hypothesis (~200 ms/step) was wrong - the
+  libm erf sweep is far cheaper than first estimated; recorded here so
+  the wrong estimate is not repeated.
+- `wgrad` loop order: `jt` outer, `lt` middle, `i` inner in 128-row
+  blocks, so the strided `a` column tile stays L1-resident across the
+  `lt` sweep. A/B (same machine state): 311-421 ms -> 216-241 ms for the
+  CE gtable shape.
+- `wgrad` tall-`m` fast path: for `m >= 128` the operand `a` is
+  materialized transposed (8x8 in-register AVX2 transpose, parallel over
+  row blocks) and the op reuses the `nn` kernel, which sustains ~2x the
+  outer-product kernel's throughput. A/B (same machine state): CE gtable
+  216-241 ms -> 132-146 ms (~118-130 GFLOPS).
+- Measured NON-win (kept as a record): transposing `b` to route the CE
+  forward `nt` through the `nn` kernel did not improve time - with
+  `k=256` small the nn sweep re-reads all of `b` from L3/DRAM per row
+  tile regardless of layout, so the transpose pass is pure overhead.
+  The direct `nt` kernel remains the CE forward path.
+
+| Trainer | p50 s/step | vs legacy scalar |
+|---|---|---|
+| scalar (BYVA_TRAIN_SIMD=0) | 2.707 | 1.00x |
+| blocked-CE axpy tier | 2.020 | 1.34x |
+| FMA tier, slice 2 (previous) | 1.184 | 2.29x |
+| **FMA tier, slice 3 (this)** | **~1.11** | **~2.4x** |
+| PyTorch reference (same session) | 0.313 | - |
+
+- Numerical parity vs PyTorch (fresh workdir, 40 steps): **PASS** -
+  max abs loss diff 1.1e-05 (gate 5e-03), max abs final weight diff
+  4.4e-05 (gate 1e-03). Final-step training loss identical to slice 2
+  (4.0092): the AVX2 polynomial paths stay inside every tolerance gate.
+- Gate status (honest record): K6 (>= 2x PyTorch) still **FAIL**
+  (~0.28x). Machine noise on this shared host is +/-10% run to run;
+  all slice-3 claims above are same-session A/B pairs.
+- Remaining profile (measured, layers=1 vs layers=4 deltas + isolated
+  kernels): CE matmuls ~450 ms/step (nt ~150 ms at ~105-130 GFLOPS is
+  the largest single kernel), attention block ~80 ms/layer (causal
+  softmax still scalar; heads/reshape copies), FFN ~70 ms/layer,
+  CE softmax now AVX2.
+- Next candidates: AVX2 causal softmax (attention), packed-panel `nt`
+  (6x16 tiles cannot go wider without spills; needs a BLAS-style packed
+  micro-kernel), AdamW update fusion, gradient-accumulation copies.
+
+## Trainer probe: per-batch transpose spawn storm fix (D-0022 Rev 2, fourth slice)
+
+Fourth acceleration slice, same TINY protocol (1024 tokens/step, 40 steps,
+AdamW lr 1e-3 wd 1e-2, seed 1, log-every 1, step-1 warmup excluded, p50 over
+runs).
+
+- Plan-vs-measurement (recorded honestly): the profile suspicion entering
+  this slice was "excess thread spawns inside `for_each_chunk_mut`". The
+  chunk arithmetic was re-derived and the suspicion **disproved** - `chunk >=
+  per_thread` already caps the spawn count at ~`available_parallelism()` per
+  call, so no change was made there.
+- Real root cause (isolated with temporary kernel benches on the attention
+  backward shape, 64 batches of [128, 32] x [128, 32]): the tall-`m` wgrad
+  fast path called the single-matrix `transpose_f32` **once per batch**, and
+  each call spawns ~`threads` scope threads of its own - 64 batches x ~4
+  tasks ~= 256 spawns for 1 MB of transposing. Measured: transpose alone
+  7.78 ms, the `nn` kernel it feeds only 0.81 ms, whole `wgrad` op 11.18 ms.
+- Fix: `transpose_f32_batched` transposes ALL batches inside ONE parallel
+  region (~`threads` spawns total, global 8-row-block work split); the
+  single-matrix helper was removed. A/B (same machine state): `wgrad` op
+  11.18 -> 1.45 ms (7.7x); graph-level backward `nt bwd attn scores`
+  12.2-13.9 -> 3.97-4.07 ms (~3.2x).
+- Trainer A/B: AdamW p50 s/step across runs 1.048 / 1.025 / 1.032 (median
+  ~1.032) vs 1.113 entering the slice, i.e. **~7%**. Final train loss
+  4.0092, bit-identical to slices 2 and 3.
+- Numerical parity vs PyTorch (fresh workdir, 40 steps): **PASS** - max abs
+  loss diff 1.141e-05 (gate 5e-03), max abs final weight diff 4.352e-05
+  (gate 1e-03).
+- Gate status (honest record): K6 (>= 2x PyTorch) still **FAIL** (~0.28x,
+  PyTorch p50 0.296-0.299 s/step same session).
+- Next candidates: unchanged from slice 3 (CE `nt` ~150 ms/step, scalar
+  causal softmax, packed-panel GEMM, AdamW fusion).
+
+## Trainer probe: causal-softmax forward parallelization (D-0022 Rev 2, fifth slice)
+
+Fifth acceleration slice, same TINY protocol (1024 tokens/step, 40 steps,
+AdamW lr 1e-3 wd 1e-2, seed 1, log-every 1, step-1 warmup excluded, p50 over
+runs).
+
+- Change: `causal_softmax` forward was a single-threaded scalar sweep over
+  every causal prefix. Rows are mutually independent, so the row loop is now
+  chunk-parallel (`for_each_chunk_mut`, value-identical by construction) and
+  the prefix exponentials run through the proven `exp8` polynomial behind the
+  usual `fma_enabled()` tier gate (new kernel `causal_softmax_prefix`).
+- Isolated A/B (64 x [128, 128]): forward ~11.4 -> ~3.0 ms (3.7x). Win
+  decomposition (honest): rerunning the scalar branch under the new parallel
+  loop gives the same ~2.5-3.0 ms - the old cost was **single-threadedness**,
+  not the scalar `exp` sweep.
+- Measured NON-win (reverted, kept as a record): AVX2-izing and row-
+  parallelizing the backward (dot + elementwise) did not improve anything -
+  a scaling probe (8..64 batches, 128..512 seq) shows the backward cost is
+  ~6 ns/element regardless of tier or parallelism, i.e. dominated by graph
+  overhead (the `gx` allocation, the grad-accumulate copy, the Sum backward
+  fill), not the softmax math. The scalar serial backward loop stays.
+- Trainer A/B: p50 across runs 1.022 / 1.039 / 1.032 (median 1.032) vs
+  1.032 entering the slice - the ~3% expected step saving is inside the
+  +/-10% machine noise and does NOT show at trainer level. Final train loss
+  4.0092, bit-identical.
+- Numerical parity vs PyTorch (fresh workdir, 40 steps): **PASS** - max abs
+  loss diff 1.341e-05 (gate 5e-03), max abs final weight diff 4.976e-05
+  (gate 1e-03). New tier-aware tests pin causal-softmax forward/backward
+  against the scalar reference on vector-boundary sizes (exact when the
+  tier is off).
+- Gate status (honest record): K6 (>= 2x PyTorch) still **FAIL** (~0.29x,
+  PyTorch p50 0.296-0.311 s/step same session).
+- Next candidates, re-ranked by the backward-overhead finding: (1) graph
+  overhead - measure the allocation/acc/reshape-copy share directly (the
+  unaccounted ~68 ms/layer between per-op sums and the 103 ms layer
+  backward), then AVX2 the grad-accumulate + kill redundant copies;
+  (2) packed-panel CE `nt` (~150 ms/step, largest single kernel);
+  (3) AdamW update fusion.
+
+## Trainer probe: backward bookkeeping (grad take + AVX2 accumulate) (D-0022 Rev 2, sixth slice)
+
+Sixth acceleration slice, same TINY protocol (1024 tokens/step, 40 steps,
+AdamW lr 1e-3 wd 1e-2, seed 1, log-every 1, step-1 warmup excluded, p50 over
+runs). This is the slice the fifth one's backward-overhead finding pointed
+at.
+
+- Change 1: `propagate` cloned every node's gradient buffer before
+  dispatching (`grad.clone()`); the reverse-order loop guarantees a node's
+  grad is fully consumed by its own propagate step, so the buffer is now
+  **moved out** (`take()`). Leaves put the buffer back (their gradient IS
+  the requested output). One full gradient copy per node eliminated.
+- Change 2: the grad-accumulate in `acc` (`slot += value` loops over
+  multi-MB buffers) now runs an AVX2 8-lane add behind the usual
+  `fma_enabled()` tier gate; elementwise, so value-identical to the scalar
+  loop.
+- Isolated A/B (one full transformer-layer backward, 1024x256): backward
+  total **103 -> ~58.7 ms (-43%)**. The unaccounted ~68 ms/layer between the
+  per-op kernel sums and the layer total was indeed bookkeeping, mostly the
+  per-node grad clone plus scalar accumulate loops.
+- Trainer A/B: AdamW p50 across runs 0.916 / 0.948 / 0.959 (median **0.948**)
+  vs 1.032 entering the slice, i.e. **-8%** (single-slice record: -11% on
+  the fastest run). Campaign total: 1.184 (slice 2) -> 0.948 = **-20%**.
+- Numerical parity vs PyTorch (fresh workdir, 40 steps): **PASS** - max abs
+  loss diff 1.341e-05 (gate 5e-03), max abs final weight diff 4.976e-05
+  (gate 1e-03), identical to the fifth slice's numbers - both changes are
+  value-identical by construction. Final train loss 4.0092, bit-identical.
+- Gate status (honest record): K6 (>= 2x PyTorch) still **FAIL**, now at
+  ~0.31x (PyTorch p50 0.294-0.311 s/step same session).
+- Next candidates: packed-panel CE `nt` (~150 ms/step, largest single
+  kernel), AdamW update fusion, remaining elementwise copies
+  (reshape/slice backward).
+
+## Trainer probe: packed-panel CE `nt` (column-partitioned) (D-0022 Rev 2, seventh slice)
+
+Seventh acceleration slice, same TINY protocol. Target: the tied-CE logits
+matmul (`out[rows, 32768] = a[rows, 256] x b[32768, 256]^T`, rows=1024 in the
+CE forward) - the largest single kernel left (~150 ms/step).
+
+- Bottleneck (measured): the row-chunked `nt_rows` kernel sweeps ALL 32k
+  columns once per 6-row tile, so the 32 MB `b` table is re-read ~171 times
+  per call (~5+ GB of L3/DRAM traffic). Isolated baseline (temp bench, 5 iters,
+  shape rows=1024 / k=256 / n=32768): **124.06 ms/op = 138.5 GFLOPS**.
+- Change: new `fma::nt_columns` kernel + dispatcher in `batched_nt`. When
+  `b` is huge (`n*k*4 >= 16 MB`) and the per-batch row count is >= 256, the
+  columns are partitioned into disjoint even slices (one per ~thread; the
+  last slice absorbs an odd tail) and rows are processed in 252-row blocks
+  (a multiple of the 6-row tile so tile membership - and therefore the FMA
+  vs scalar path per row - is unchanged). Every `b` element is now read
+  ~rows/252 times instead of ~rows/6. The 6x2 register tile, the TILE-step
+  k sweep, and the accumulation order are byte-for-byte the ones in
+  `nt_rows`, so results are bit-identical. Small MLP/attention shapes never
+  reach the threshold and keep the exact legacy path.
+- Isolated A/B: **124.06 -> ~91.5 ms/op median** (5-run pool 80.3-98.3,
+  ~188 GFLOPS, best 80.3 = 214 GFLOPS) = **~1.35x on the kernel**. A quick
+  ROW_BLOCK sweep (126/252/504) showed no winner outside machine noise
+  (sandbox noise is +-15% run-to-run at this scale); 252 kept. Honest note:
+  the win is real but smaller than hoped - after removing the L3 re-read
+  storm the kernel is bounded by L1/L2 `a` re-reads per 2-column tile
+  (a structural limit of the 6x2 tile at k=256), not by DRAM.
+- Trainer A/B (AdamW p50, 3 fresh runs): 0.891 / 0.869 / 0.908, median
+  **0.891** vs 0.948 entering the slice = **-6%**. Campaign total:
+  1.184 (slice 2) -> 0.891 = **-25%**.
+- Numerical parity vs PyTorch (fresh workdir, 40 steps): **PASS** - max abs
+  loss diff 1.101e-05 (gate 5e-03), max abs final weight diff 4.554e-05
+  (gate 1e-03). Final train loss 4.0092, bit-identical to all previous
+  slices.
+- New test: `nt_columns_matches_nt_rows_bitwise_all_partitions` (bitwise
+  equality against `nt_rows` across 1/2/3/5/8 column slices, tile/block
+  edges, odd n, odd rows).
+- Gate status (honest record): K6 (>= 2x PyTorch) still **FAIL**, now at
+  ~0.30x (PyTorch p50 0.282-0.298 s/step same session).
+- Next candidates: gtable wgrad packed-panel (CE backward), AdamW update
+  fusion, remaining elementwise copies (reshape/slice backward).
+
+## Trainer probe: CE-backward profile, nn row-blocking, zero-copy grad accumulation, parallel AdamW (D-0022 Rev 2, eighth slice)
+
+Eighth acceleration slice, same TINY protocol. Three candidates from the
+seventh slice's "next" list, executed measure-first.
+
+- Profiling (temp bench, shape n=1024 / d=256 / vocab=32768): tied-CE
+  backward = **229.1 ms/op** total, of which ghidden
+  (`batched_nn(probs, table)`) = 86.4 ms/op (199 GFLOPS) and gtable
+  (`batched_wgrad(probs, hidden)`) = 151.3 ms/op (114 GFLOPS, tall-m path
+  via transpose + `nn`). AdamW scalar update over the 11,670,016 TINY
+  parameters: **29.38 ms/step**.
+- E1 (gtable via `wgrad_rows` directly, skipping the tall-m transpose path):
+  221.25 ms - **WORSE than the 151+86 split, non-win, reverted**.
+- E2 (gtableT = `nn(hiddenT, probs)` then transpose the 32 MB output):
+  553.71 ms - **far worse, non-win recorded**. The transpose of the huge
+  output dominates; the tall-m path stays.
+- `nn_rows` restructured to a cache-blocking nest
+  `kb -> itb(48-row block) -> jt(16-col tile) -> it(6-row sub-tile)` with
+  `ROW_BLOCK = 48`: the `b[jt]` slice (32 KB) stays L1-resident across the
+  sub-tiles of a row block, the `a` block (96 KB) fits L2. Per-element op
+  order is unchanged, so results are bit-identical (all kernel tests pass).
+  Isolated A/B over ROW_BLOCK 48/96/192 was **machine-noise bound**
+  (ghidden 71-102 ms, gtable 122-146 ms across all settings), so the honest
+  claim is modest: gtable possibly ~151 -> ~130 ms/op median (~1.15x),
+  ghidden neutral within noise. The nest is kept (structurally better, same
+  bits); an end-to-end trainer A/B is the real verdict below.
+- Zero-copy grad accumulation: new `Graph::acc_move(node, contrib)` - when a
+  node's grad is still `None` the contribution Vec is **moved** into the slot
+  (zero copies); when a second contribution arrives it falls back to the
+  existing AVX2 `add_into`. All call sites that produce a fresh `Vec` per
+  backward were converted (matmul/attention/softmax/layernorm/gelu/embed/
+  CE backward, ~20 sites). Reshape backward is now a pure move
+  (`acc_move(inputs[0], gy)`) with the old `Tensor::from_vec(..).to_vec()`
+  clone deleted. Honest calibration: a 1 MB copy measured 0.042 ms, so this
+  trims bookkeeping overhead rather than moving the needle alone; it also
+  removes the clone from the largest grads (e.g. gtable, 32 MB).
+- Parallel AdamW: `AdamW::step` now partitions the flat p/g/m/v vectors into
+  one chunk per thread (`std::thread::scope`, threshold
+  `threads > 1 && len >= 262_144`). Each element's update depends only on
+  its own state, so chunking cannot change results; `decay` is hoisted out
+  of the loop (loop-invariant f32, same value). Isolated A/B over the 11.67M
+  TINY parameters: **29.38 -> 7.60 ms/op = 3.9x** (~22 ms/step saved).
+- Trainer A/B (AdamW p50, 3 fresh runs): 0.780 / 0.831 / 0.803, median
+  **0.803** vs 0.891 entering the slice = **-10%**. Campaign total:
+  1.184 (slice 2) -> 0.803 = **-32%**.
+- Numerical parity vs PyTorch (fresh workdir, 40 steps): **PASS** - max abs
+  loss diff 1.101e-05 (gate 5e-03), max abs final weight diff 4.554e-05
+  (gate 1e-03), identical to the seventh slice - every change in this slice
+  is bit-identical by construction. Final train loss 4.0092.
+- New tests: `adamw_parallel_step_matches_serial_reference_bitwise`
+  (300k elements, 2 steps, params/m/v compared bit-for-bit against a serial
+  replication of the formula in the test) and
+  `adamw_update_slice_is_chunk_invariant` (odd 3-way chunk split of a
+  100,003-element vector vs the whole-vector pass, bitwise).
+- Gate status (honest record): K6 (>= 2x PyTorch) still **FAIL**, now at
+  ~0.33x (Rust p50 0.803 vs PyTorch p50 0.289-0.296 s/step same session).
+  The remaining time is dominated by the tied-CE pair (ghidden nn + gtable
+  wgrad, ~85 + ~130 ms/step after this slice) - the gtable kernel is still
+  ~3x above its FMA roofline estimate (~38 ms) and needs a BLAS-style packed
+  panel; that is the next candidate, alongside a longer-horizon measure of
+  whether the nn row-blocking shows up once trainer-level noise is averaged
+  over more steps.
+
+## Trainer probe: gtable wgrad packed-panel + NT-store transpose - both non-wins (D-0022 Rev 2, ninth slice)
+
+Ninth acceleration slice, same TINY protocol. Target: the CE-backward gtable
+wgrad (tall-m path = 128 MB transpose + `nn`, measured ~75-127 ms/op across
+runs, median ~88), still ~3x above its FMA-roofline estimate (~38 ms).
+Measure-first; both candidates LOST and were reverted - recorded per D-0008
+so the candidate is closed with data.
+
+- Baseline decomposition (temp bench, m=1024 / k=32768 / n=256): full
+  tall-m `batched_wgrad` = 73.5-127.4 ms/op (median ~88 across 4 runs;
+  sandbox noise +-30% at this scale), transpose alone = 26.0-33.2 ms/op,
+  `nn` alone (rows=32768, k=1024, n=256) = 45.3-71.1 ms/op (median ~47 =
+  ~366 GFLOPS). Analysis: the `nn` kernel's 6x2 tile issues 12 FMAs per
+  6-cycle window = 2 FMA/cycle/core, i.e. it already saturates the FMA
+  ports (~448 GFLOPS 4-thread ceiling); the measured 366 is ~82% of that.
+  The kernel is compute-port bound, not memory bound - a wider register
+  tile cannot exceed the same 2-FMA/cycle ceiling on AVX2 (16 ymm), so the
+  remaining headroom on `nn` is ~18% at most.
+- E3 (packed-panel wgrad: pack a [panel, m] slice of `a^T` straight from
+  the strided source per 48/126/252/504/1008-row output panel, skipping
+  the 128 MB `at` materialization): best panel sizes 48/252 measured
+  76.8-102.3 ms/op (median ~87) vs full-path 73.5-127.4 (median ~88) in
+  interleaved runs - a **wash within noise**; the strided ~192 B-per-row
+  source reads cost as much as the transpose they avoid. Larger panels
+  (504/1008) lose badly (116-170 ms). **Non-win, reverted.**
+- E4 (non-temporal `_mm256_stream_ps` stores in `transpose_block` for
+  huge outputs, saving the 128 MB store RFO): transpose 26-33 -> **118
+  ms/op** - far WORSE. The two 32 B halves of each 64 B `at` line are
+  written by different 8-row bands ~4 KB of intervening stores apart, so
+  write-combining fails and partial-line NT evictions cost more than the
+  RFO they save. **Non-win, reverted.**
+- Determinism finding (pre-existing, now documented): the tall-m gtable
+  result depends on where `for_each_chunk_mut` chunk boundaries fall -
+  rows in a chunk's last `rows % 6` slots take the scalar edge sweep,
+  whose sequential rounding differs from the FMA tile (max abs diff
+  measured 9.9e-5, 1420/8.4M elements for a 8192-row chunk boundary with
+  4 threads). Same machine + thread count -> same bits (all parity runs
+  are reproducible), but bits can differ across thread counts. The
+  packed-panel experiment (fixed 48-row panels) would actually remove
+  this dependence, but since it is not a speed win the old path stays;
+  fixing determinism across thread counts remains open future work (it
+  changes bits).
+- Gate status (honest record): K6 (>= 2x PyTorch) unchanged at ~0.33x;
+  trainer p50 stays 0.803 s/step. The tied-CE pair is now measured to be
+  near its structural floor with the current micro-kernel; the next
+  meaningful lever would be a fundamentally different GEMM structure
+  (e.g. larger register tiles needing AVX-512, or fusing the CE backward
+  scale/shift into `nn`), or acceleration elsewhere in the step profile.
+
+## Trainer GEMM tier: AVX-512 16-lane kernels + runtime-gated dispatch (D-0022 Rev 2, tenth slice)
+
+- Date: 2026-12-04. Toolchain: rustc 1.100.0 release; same sandbox
+  (Xeon 6985P-C, 5 cores; avx512f/bw/cd/dq/vl/fp16/bf16/vnni
+  verified). MSRV bumped 1.85 -> 1.89 (see below).
+- Research-first protocol (external references cross-checked against
+  independent local verification before use): Colfax Research
+  (AVX-512 FMA latency/throughput, 2 FMA ports, 32 zmm registers),
+  a public SGEMM formulation write-up (outer-product register budget
+  MR*(NR/VL)+NR/VL+1 <= 32, classic 6x16 AVX2 tile), Tommesani
+  (opmask/masked-load tails), and a Rust-vs-C intrinsics survey
+  (AVX-512 can lose to AVX2 via downclocking; feature detection must
+  be cached and hoisted). Key license/feasibility check: AVX-512 is a
+  public ISA (Intel SDM Vol. 2), royalty-free, stabilized in Rust
+  1.89 (`core::arch::x86_64`, `_mm512_*` intrinsics) with
+  `is_x86_feature_detected!("avx512f")` support - no binaries,
+  no reverse engineering needed.
+- Local empirical verification (standalone cargo project, edition
+  2024) BEFORE any repo code: `avx512f` detected at runtime;
+  `_mm512_fmadd_ps` exact per spec; `_mm512_reduce_add_ps` horizontal
+  sum equals the AVX2-style balanced tree bit-for-bit on 100k random
+  inputs (0 differing bits) - so the fixed reduction tree stays
+  deterministic; masked-tail loads (`_mm512_maskz_loadu_ps`) correct;
+  compute-bound FMA probe (12 independent register-resident chains,
+  median of 5 stable runs): **AVX-512 363 GFLOP/s vs AVX2 257
+  GFLOP/s = 1.41x ceiling**; bandwidth-bound probe only 1.05-1.08x.
+  Cross-k dot-product grouping changes bits (verified a != b), so the
+  512 tier is NOT bit-identical to the AVX2 tier -> tolerance tests.
+- Tier design (`crates/autodiff/src/gemm.rs`): new
+  `avx512_enabled()` gate, strictly below FMA in the hierarchy
+  (avx512 ⊆ fma ⊆ blocked ⊆ scalar): requires `fma_enabled()`,
+  `BYVA_TRAIN_AVX512 != "0"` (escape hatch), and runtime
+  `is_x86_feature_detected!("avx512f")`; cached in a `OnceLock` per
+  process. `mod avx512` holds four 16-lane twins of the AVX2
+  kernels, same fixed partitions and register discipline, doubling
+  lane width: `nn_rows` (6x32 tile, 12 zmm accumulators, KB=512
+  unchanged, RMW per k-block), `nt_rows` (6x2), `nt_columns`
+  (ROW_BLOCK=252), `wgrad_rows` (IB=128), with `hsum_ps` =
+  `_mm512_reduce_add_ps`. Dispatchers (`batched_nn` / `batched_nt` /
+  `batched_wgrad`) pick the tier once per call; tall-m wgrad routes
+  through transpose + `batched_nn`, so it picks up 512 automatically.
+- New tests (3): the `nt_columns`/`nt_rows` 512 pair stays bitwise
+  equal across every partition; all four 512 kernels match a scalar
+  reference within tolerance on full tiles, ragged edges, and
+  `n`/`k` below lane width (shapes 12/16/40, 13/17/33, 48/256/64,
+  7/600/9, 19/130/70); dispatch is deterministic across repeated
+  calls. Workspace: 246 tests pass, 0 failures (512 tier active on
+  this sandbox).
+- Measured speedups (honest, medians of interleaved runs, shape
+  tied-CE n=1024 / vocab=32768 / d=256, 15 samples per op):
+  `ghidden` 74.0 -> 61.4 ms (**1.20x**), `gtable` 124.5 -> 110.4 ms
+  (**1.13x**), `nt_fwd` 77.8 -> 75.0 ms (**1.04x**). All three are
+  bandwidth-bound at these shapes, so the 1.41x FMA ceiling is not
+  reachable; the gain matches the arithmetic-intensity headroom.
+- Trainer-level A/B (d128/4L, tb1280, 12 steps, 3 runs x 2 tiers,
+  CLI): AVX2 median total ~11.12 s vs AVX-512 ~10.88 s = **-2.2%**
+  wall-clock, consistent with the isolated ~3-9% op-level gains
+  diluted by init/IO/shuffle overhead. Parity gate end-to-end with
+  the 512 tier active: **PASS** - max loss diff 8.900e-07 (gate
+  5e-3), max weight diff 4.167e-05 (gate 1e-3), tighter than the
+  AVX2 tier's 3.8e-06 / 6.5e-05.
+- E5 (recorded non-win, fully reverted): 6x64 `nn_rows64` tile
+  (24 zmm accumulators + 4 b + 1 av = 29 zmm, 128 KB b-tile) measured
+  138-172 ms/op vs ~61 ms baseline on the ghidden shape - **2.3x
+  WORSE**; the doubled b panel thrashes L1/L2. Removed; the 6x32
+  tile stays.
+- MSRV: workspace `rust-version` bumped 1.85 -> 1.89 because the
+  AVX-512 intrinsics stabilized in 1.89; decision recorded as an
+  amendment to D-0004 in `docs/DECISIONS.md`. Runtime dispatch is
+  unaffected: binaries still run on pre-AVX-512 CPUs (tier falls
+  back to FMA/AVX2/scalar by detection).
+- Lint cleanup (rustc/clippy 1.100 emits new lints vs the CI
+  toolchain that reviewed earlier slices): `chunks_exact_to_as_chunks`
+  refactors across autodiff/data/model/trainer/runtime/convert
+  (with `#[allow]` + comments in the two `runtime/quant` sites where
+  the iterator remainder drives a scalar tail), let-chains
+  `collapsible_if` collapses in data/tokenizer/trainer, and
+  `manual_is_multiple_of` in model/trainer. No behavior change;
+  full gate green after: fmt, clippy `-D warnings`, 246 release
+  tests, cargo doc, python unittest (75 OK, 1 skipped).
+- Gate status (honest record): K6 (>= 2x PyTorch) unchanged at
+  ~0.34x (trainer p50 ~0.803 s/step vs PyTorch 0.314). The 512 tier
+  is a free, runtime-gated win (~2-9% depending on level), but the
+  tied-CE ops remain bandwidth-bound; the next structural lever is
+  fusing the CE-backward scale/shift into `nn`, reducing the cached
+  `probs` traffic, or moving the exp sweep off the critical path.

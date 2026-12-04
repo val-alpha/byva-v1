@@ -5,6 +5,7 @@ description = "BYVA pure-Rust training loop (method ne2410)"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+license.workspace = true
 
 [dependencies]
 byva-autodiff = { path = "../autodiff" }

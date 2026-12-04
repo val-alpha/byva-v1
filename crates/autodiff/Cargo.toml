@@ -5,6 +5,7 @@ description = "BYVA reverse-mode autodiff tape for the Rust training path"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+license.workspace = true
 
 [dependencies]
 byva-tensor = { path = "../tensor" }

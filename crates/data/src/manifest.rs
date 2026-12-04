@@ -146,13 +146,13 @@ impl Manifest {
             if shard.bytes == 0 {
                 return Err(invalid(format!("shard {} records zero bytes", shard.name)));
             }
-            if let Some(previous) = previous {
-                if shard.name.as_str() <= previous {
-                    return Err(invalid(format!(
-                        "shard names must be strictly increasing; {} follows {}",
-                        shard.name, previous
-                    )));
-                }
+            if let Some(previous) = previous
+                && shard.name.as_str() <= previous
+            {
+                return Err(invalid(format!(
+                    "shard names must be strictly increasing; {} follows {}",
+                    shard.name, previous
+                )));
             }
             previous = Some(shard.name.as_str());
         }

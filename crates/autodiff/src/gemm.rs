@@ -1,0 +1,1564 @@
+//! Register-blocked AVX2+FMA GEMM kernels for the training hot paths.
+//!
+//! Index loops are the natural spelling here: every iteration does raw
+//! pointer arithmetic tied to the loop variable, so iterator forms would
+//! obscure the kernel body.
+#![allow(clippy::needless_range_loop)]
+//!
+//! Three shapes cover every dense op in the tape:
+//!
+//! - `nn`:    `C[m, n]  = A[m, k] x B[k, n]`
+//! - `nt`:    `C[m, n]  = A[m, k] x B[n, k]^T`
+//! - `wgrad`: `C[k, n]  = sum_i A[i, k] (x) gy[i, n]` (outer-product form)
+//!
+//! The kernels accumulate in ymm registers through FMA, so their reduction
+//! order differs from the scalar/axpy paths: results are deterministic and
+//! thread-count independent (fixed output partition, register-private
+//! accumulators) but NOT bit-identical to the legacy axpy paths. Every call
+//! site keeps the legacy path reachable: `BYVA_TRAIN_SIMD=0` disables the
+//! whole fast tier, `BYVA_TRAIN_FMA=0` keeps the bit-identical axpy tier
+//! while still allowing the blocked (non-FMA) cross-entropy path.
+
+/// AVX-512 GEMM tier gate, resolved once per process. The 512-bit tier is a
+/// strict superset of the FMA tier's preconditions: it requires the FMA tier
+/// to be on (so `BYVA_TRAIN_FMA=0`/`BYVA_TRAIN_SIMD=0` also disable it), then
+/// additionally honours its own escape hatch `BYVA_TRAIN_AVX512=0` and the
+/// runtime `avx512f` probe. The tier is deterministic per process but NOT
+/// bit-identical to the AVX2 tier (the 16-lane accumulators change the
+/// horizontal-sum lane grouping); every consumer compares tiers with
+/// tolerances, never bitwise across tiers.
+pub(super) fn avx512_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        if !fma_enabled() || std::env::var("BYVA_TRAIN_AVX512").ok().as_deref() == Some("0") {
+            return false;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("avx512f")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    })
+}
+
+/// FMA GEMM tier gate, resolved once per process. `BYVA_TRAIN_FMA=0` forces
+/// the bit-identical axpy tier; `BYVA_TRAIN_SIMD=0` disables the whole fast
+/// tier (scalar everywhere). Otherwise the tier requires both `avx2` and
+/// `fma`.
+pub(super) fn fma_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        if std::env::var("BYVA_TRAIN_FMA").ok().as_deref() == Some("0")
+            || std::env::var("BYVA_TRAIN_SIMD").ok().as_deref() == Some("0")
+        {
+            return false;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    })
+}
+
+/// k-block width of the `nn` kernel: one `B` block stays L2-resident while
+/// every row tile sweeps it, and the output tiles are read-modify-written
+/// once per block.
+const KB: usize = 512;
+
+/// Register-tile width: 8 f32 lanes per ymm register.
+const TILE: usize = 8;
+
+/// Threads available for output-partitioned parallelism (1 if unknown).
+fn parallel_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+}
+
+/// `*mut T` wrapper implementing `Send` for scope-thread tasks that write
+/// provably disjoint elements (see `transpose_f32_batched`).
+#[derive(Clone, Copy)]
+struct SendPtr<T>(*mut T);
+unsafe impl<T> Send for SendPtr<T> {}
+
+impl<T> SendPtr<T> {
+    /// Method accessor (instead of field access) so closure capture keeps
+    /// the `Send` wrapper intact under edition-2024 disjoint capture.
+    fn get(self) -> *mut T {
+        self.0
+    }
+}
+
+/// Batched variant of `transpose_f32`: transposes `batches` independent
+/// `[m, k]` matrices (contiguous in both buffers) inside ONE parallel
+/// region, so the spawn count stays at ~`threads` regardless of the batch
+/// count. Calling the single-matrix version per batch would spawn
+/// `batches x (m/8 / threads)` scope threads, which for the attention
+/// backward shape (64 batches of [128, 32]) measured ~7.8 ms of pure spawn
+/// overhead against ~0.1 ms of actual transposing work.
+fn transpose_f32_batched(out: &mut [f32], src: &[f32], batches: usize, m: usize, k: usize) {
+    if batches == 0 || m == 0 || k == 0 {
+        return;
+    }
+    let src_ptr = SendPtr(src.as_ptr().cast_mut());
+    let out_ptr = SendPtr(out.as_mut_ptr());
+    let i_blocks = m.div_ceil(8);
+    let total_blocks = batches * i_blocks;
+    let threads = parallel_threads().max(1);
+    let per_task = total_blocks.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for task_start in (0..total_blocks).step_by(per_task) {
+            let task_end = (task_start + per_task).min(total_blocks);
+            let (out_ptr, src_ptr) = (out_ptr, src_ptr);
+            scope.spawn(move || {
+                // Safety: task writes exactly the out columns
+                // `[8*ib, 8*ib+8)` of every row of its own batches -
+                // element-wise disjoint from every other task; `src` is
+                // read-only.
+                unsafe {
+                    for block in task_start..task_end {
+                        let o = block / i_blocks;
+                        let ib = block % i_blocks;
+                        let i0 = ib * 8;
+                        let i1 = (i0 + 8).min(m);
+                        #[cfg(target_arch = "x86_64")]
+                        transpose_block(
+                            out_ptr.get().add(o * k * m),
+                            src_ptr.get().add(o * m * k),
+                            m,
+                            k,
+                            i0,
+                            i1,
+                        );
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            let out_b = out_ptr.get().add(o * k * m);
+                            let src_b = src_ptr.get().add(o * m * k);
+                            for i in i0..i1 {
+                                for l in 0..k {
+                                    *out_b.add(l * m + i) = *src_b.add(i * k + l);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Transposes the `i` rows `[i0, i1)` (at most 8) of `src[m, k]` into the
+/// matching columns of `out[k, m]`.
+///
+/// Safety: `out_ptr`/`src_ptr` must cover `[k, m]`/`[m, k]` floats; callers
+/// partition `i` disjointly; the process probe must have confirmed `avx2`
+/// (x86_64 builds).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn transpose_block(
+    out_ptr: *mut f32,
+    src_ptr: *const f32,
+    m: usize,
+    k: usize,
+    i0: usize,
+    i1: usize,
+) {
+    // Safety: guaranteed by the caller contract.
+    unsafe {
+        use std::arch::x86_64::*;
+        let full = i1 - i0 == 8;
+        let mut l0 = 0;
+        while l0 + 8 <= k {
+            if full {
+                let r0 = _mm256_loadu_ps(src_ptr.add(i0 * k + l0));
+                let r1 = _mm256_loadu_ps(src_ptr.add((i0 + 1) * k + l0));
+                let r2 = _mm256_loadu_ps(src_ptr.add((i0 + 2) * k + l0));
+                let r3 = _mm256_loadu_ps(src_ptr.add((i0 + 3) * k + l0));
+                let r4 = _mm256_loadu_ps(src_ptr.add((i0 + 4) * k + l0));
+                let r5 = _mm256_loadu_ps(src_ptr.add((i0 + 5) * k + l0));
+                let r6 = _mm256_loadu_ps(src_ptr.add((i0 + 6) * k + l0));
+                let r7 = _mm256_loadu_ps(src_ptr.add((i0 + 7) * k + l0));
+                let t0 = _mm256_unpacklo_ps(r0, r1);
+                let t1 = _mm256_unpackhi_ps(r0, r1);
+                let t2 = _mm256_unpacklo_ps(r2, r3);
+                let t3 = _mm256_unpackhi_ps(r2, r3);
+                let t4 = _mm256_unpacklo_ps(r4, r5);
+                let t5 = _mm256_unpackhi_ps(r4, r5);
+                let t6 = _mm256_unpacklo_ps(r6, r7);
+                let t7 = _mm256_unpackhi_ps(r6, r7);
+                let s0 = _mm256_shuffle_ps(t0, t2, 0x44);
+                let s1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+                let s2 = _mm256_shuffle_ps(t1, t3, 0x44);
+                let s3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+                let s4 = _mm256_shuffle_ps(t4, t6, 0x44);
+                let s5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+                let s6 = _mm256_shuffle_ps(t5, t7, 0x44);
+                let s7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+                _mm256_storeu_ps(
+                    out_ptr.add(l0 * m + i0),
+                    _mm256_permute2f128_ps(s0, s4, 0x20),
+                );
+                _mm256_storeu_ps(
+                    out_ptr.add((l0 + 1) * m + i0),
+                    _mm256_permute2f128_ps(s1, s5, 0x20),
+                );
+                _mm256_storeu_ps(
+                    out_ptr.add((l0 + 2) * m + i0),
+                    _mm256_permute2f128_ps(s2, s6, 0x20),
+                );
+                _mm256_storeu_ps(
+                    out_ptr.add((l0 + 3) * m + i0),
+                    _mm256_permute2f128_ps(s3, s7, 0x20),
+                );
+                _mm256_storeu_ps(
+                    out_ptr.add((l0 + 4) * m + i0),
+                    _mm256_permute2f128_ps(s0, s4, 0x31),
+                );
+                _mm256_storeu_ps(
+                    out_ptr.add((l0 + 5) * m + i0),
+                    _mm256_permute2f128_ps(s1, s5, 0x31),
+                );
+                _mm256_storeu_ps(
+                    out_ptr.add((l0 + 6) * m + i0),
+                    _mm256_permute2f128_ps(s2, s6, 0x31),
+                );
+                _mm256_storeu_ps(
+                    out_ptr.add((l0 + 7) * m + i0),
+                    _mm256_permute2f128_ps(s3, s7, 0x31),
+                );
+            } else {
+                for i in i0..i1 {
+                    for l in l0..l0 + 8 {
+                        *out_ptr.add(l * m + i) = *src_ptr.add(i * k + l);
+                    }
+                }
+            }
+            l0 += 8;
+        }
+        for i in i0..i1 {
+            for l in l0..k {
+                *out_ptr.add(l * m + i) = *src_ptr.add(i * k + l);
+            }
+        }
+    }
+}
+
+/// Splits `buf` into contiguous chunks and runs `f(start, chunk)` on each,
+/// spawning threads only when the buffer is large enough to amortize the
+/// spawn. Chunks form a fixed partition of the buffer.
+fn for_each_chunk_mut<T: Send>(
+    buf: &mut [T],
+    min_chunk: usize,
+    f: impl Fn(usize, &mut [T]) + Sync + Send,
+) {
+    if buf.is_empty() {
+        return;
+    }
+    let min_chunk = min_chunk.max(1);
+    let threads = parallel_threads();
+    let chunk = if threads <= 1 || buf.len() <= min_chunk {
+        buf.len()
+    } else {
+        let per_thread = buf.len().div_ceil(threads);
+        per_thread.div_ceil(min_chunk) * min_chunk
+    };
+    if chunk >= buf.len() {
+        f(0, buf);
+        return;
+    }
+    let f_ref = &f;
+    std::thread::scope(|scope| {
+        for (index, piece) in buf.chunks_mut(chunk).enumerate() {
+            let start = index * chunk;
+            scope.spawn(move || f_ref(start, piece));
+        }
+    });
+}
+
+/// Rows per parallel task for a kernel whose per-row cost is `row_macs`
+/// multiply-accumulates: targets roughly 256k MACs per task.
+fn min_rows_for(row_macs: usize) -> usize {
+    ((262_144 / row_macs.max(1)) + 1).clamp(1, 256)
+}
+
+#[cfg(target_arch = "x86_64")]
+mod fma {
+    use super::{KB, TILE};
+    use std::arch::x86_64::*;
+
+    /// `c[i, j] = sum_l a[i, l] * b[l, j]` for `rows` batch-local rows,
+    /// written into `c` starting at row `c_row_base`. 6x16 register tiles (12
+    /// ymm accumulators) keep the FMA:load ratio near the 2-FMA/cycle roof:
+    /// per `l`, 2 `b` loads + 6 broadcasts feed 12 FMAs. Loop nest is
+    /// `k-block -> 48-row block -> column tile -> row tile`: k-blocking (KB)
+    /// keeps one `B` block L2-resident, and the 48-row block makes the
+    /// `B[jt]` column slice (KB x 16 x 4 B = 32 KB) L1-resident across the 8
+    /// row tiles of the block while the `a` row block (48 x KB x 4 B =
+    /// 96 KB) stays L2-resident across the column sweep - both operands
+    /// stream from L3/DRAM ~once. Output tiles are read-modify-written once
+    /// per k-block. Edge rows/columns fall back to a scalar sweep with the
+    /// same RMW semantics. The loop reordering does not change any output
+    /// element's accumulation order (k-blocks and in-block `l` sweeps are
+    /// in the same sequence), so results are bit-identical to the previous
+    /// row-tile-outer nest.
+    ///
+    /// Safety: the process probe must have confirmed `avx2` and `fma`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(super) unsafe fn nn_rows(
+        c: &mut [f32],
+        c_row_base: usize,
+        a: &[f32],
+        b: &[f32],
+        rows: usize,
+        k: usize,
+        n: usize,
+    ) {
+        // Safety: guaranteed by the caller contract (see module docs).
+        unsafe {
+            let a_ptr = a.as_ptr();
+            let b_ptr = b.as_ptr();
+            let c_ptr = c.as_mut_ptr();
+            let rows6 = rows - rows % 6;
+            let n16 = n - n % 16;
+            const ROW_BLOCK: usize = 48; // row tiles; multiple of 6
+            let mut kb = 0;
+            while kb < k {
+                let k_end = KB.min(k - kb);
+                let rmw = kb != 0;
+                let mut itb = 0;
+                while itb < rows6 {
+                    let ib_end = (itb + ROW_BLOCK).min(rows6);
+                    let mut jt = 0;
+                    while jt < n16 {
+                        let mut it = itb;
+                        while it < ib_end {
+                            let mut acc = [[_mm256_setzero_ps(); 2]; 6];
+                            for l in kb..kb + k_end {
+                                let bv0 = _mm256_loadu_ps(b_ptr.add(l * n + jt));
+                                let bv1 = _mm256_loadu_ps(b_ptr.add(l * n + jt + 8));
+                                for r in 0..6 {
+                                    let av = _mm256_set1_ps(*a_ptr.add((it + r) * k + l));
+                                    acc[r][0] = _mm256_fmadd_ps(av, bv0, acc[r][0]);
+                                    acc[r][1] = _mm256_fmadd_ps(av, bv1, acc[r][1]);
+                                }
+                            }
+                            for r in 0..6 {
+                                let slot0 = c_ptr.add((c_row_base + it + r) * n + jt);
+                                let slot1 = c_ptr.add((c_row_base + it + r) * n + jt + 8);
+                                if rmw {
+                                    _mm256_storeu_ps(
+                                        slot0,
+                                        _mm256_add_ps(_mm256_loadu_ps(slot0), acc[r][0]),
+                                    );
+                                    _mm256_storeu_ps(
+                                        slot1,
+                                        _mm256_add_ps(_mm256_loadu_ps(slot1), acc[r][1]),
+                                    );
+                                } else {
+                                    _mm256_storeu_ps(slot0, acc[r][0]);
+                                    _mm256_storeu_ps(slot1, acc[r][1]);
+                                }
+                            }
+                            it += 6;
+                        }
+                        jt += 16;
+                    }
+                    itb += ROW_BLOCK;
+                }
+                // Edge region: everything the full tiles did not cover.
+                for i in 0..rows {
+                    let j_start = if i >= rows6 { 0 } else { n16 };
+                    for j in j_start..n {
+                        let slot = (c_row_base + i) * n + j;
+                        let mut sum = if rmw { c[slot] } else { 0.0 };
+                        for l in kb..kb + k_end {
+                            sum += a[i * k + l] * b[l * n + j];
+                        }
+                        c[slot] = sum;
+                    }
+                }
+                kb += k_end;
+            }
+        }
+    }
+
+    /// `c[i, j] = sum_l a[i, l] * b[j, l]` for `rows` batch-local rows
+    /// (`b` is `[n, k]` row-major). Both operands are contiguous along `k`,
+    /// so the reduction vectorizes over `k` with 8-lane accumulators;
+    /// 6-row x 2-column tiles (12 ymm accumulators) halve the `b` loads per
+    /// FMA vs the single-column form. A fixed horizontal-sum tree and a
+    /// scalar k-tail close each tile; one `b` row pair stays L1-hot across
+    /// the row tile.
+    ///
+    /// Safety: the process probe must have confirmed `avx2` and `fma`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(super) unsafe fn nt_rows(
+        c: &mut [f32],
+        c_row_base: usize,
+        a: &[f32],
+        b: &[f32],
+        rows: usize,
+        n: usize,
+        k: usize,
+    ) {
+        // Safety: guaranteed by the caller contract (see module docs).
+        unsafe {
+            let a_ptr = a.as_ptr();
+            let b_ptr = b.as_ptr();
+            let c_ptr = c.as_mut_ptr();
+            let rows6 = rows - rows % 6;
+            let n2 = n - n % 2;
+            let mut it = 0;
+            while it < rows6 {
+                let mut jt = 0;
+                while jt < n2 {
+                    let mut acc = [[_mm256_setzero_ps(); 2]; 6];
+                    let mut l = 0;
+                    while l + TILE <= k {
+                        let bv0 = _mm256_loadu_ps(b_ptr.add(jt * k + l));
+                        let bv1 = _mm256_loadu_ps(b_ptr.add((jt + 1) * k + l));
+                        for r in 0..6 {
+                            let av = _mm256_loadu_ps(a_ptr.add((it + r) * k + l));
+                            acc[r][0] = _mm256_fmadd_ps(av, bv0, acc[r][0]);
+                            acc[r][1] = _mm256_fmadd_ps(av, bv1, acc[r][1]);
+                        }
+                        l += TILE;
+                    }
+                    for r in 0..6 {
+                        for (col, acc_c) in acc[r].iter().enumerate() {
+                            let mut sum = hsum_ps(*acc_c);
+                            for t in l..k {
+                                sum += a[(it + r) * k + t] * b[(jt + col) * k + t];
+                            }
+                            *c_ptr.add((c_row_base + it + r) * n + jt + col) = sum;
+                        }
+                    }
+                    jt += 2;
+                }
+                // Column edge for the full-tile rows.
+                for r in 0..6 {
+                    for j in n2..n {
+                        let mut sum = 0.0f32;
+                        for l in 0..k {
+                            sum += a[(it + r) * k + l] * b[j * k + l];
+                        }
+                        *c_ptr.add((c_row_base + it + r) * n + j) = sum;
+                    }
+                }
+                it += 6;
+            }
+            // Row edge.
+            for i in rows6..rows {
+                for j in 0..n {
+                    let mut sum = 0.0f32;
+                    for l in 0..k {
+                        sum += a[i * k + l] * b[j * k + l];
+                    }
+                    *c_ptr.add((c_row_base + i) * n + j) = sum;
+                }
+            }
+        }
+    }
+
+    /// Packed-panel variant of `nt_rows` for huge-`b` shapes (the tied-CE
+    /// shape: k=256, n=32768 makes `b` a 32 MB table). `nt_rows` re-reads the
+    /// whole of `b` once per 6-row tile (~170 full 32 MB passes on the CE
+    /// shape, purely from L3/DRAM). Here the COLUMNS `[j0, j1)` are one
+    /// thread's slice and the row loop is blocked: per `ROW_BLOCK` rows the
+    /// thread sweeps only its own `b` slice, so every `b` element is read
+    /// ~`rows / ROW_BLOCK` times instead of ~`rows / 6` times, while the
+    /// `a` row block (`ROW_BLOCK * k * 4 B` = 256 KB) stays L2-resident and
+    /// the 2 KB `b[jt]` tile stays L1-resident across the row block.
+    ///
+    /// The 6x2 register tile, the `TILE`-step `k` sweep, and the accumulation
+    /// order are byte-for-byte the ones in `nt_rows`, and each output element
+    /// is computed exactly once, so results are value-identical to the
+    /// row-chunked path. `[j0, j1)` must be even-bounded except that the last
+    /// slice may end at `n` (odd tail columns are handled scalar).
+    ///
+    /// Safety: the process probe must have confirmed `avx2` and `fma`; the
+    /// caller must partition `[j0, j1)` disjointly across threads (and per
+    /// batch when `batches > 1`).
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn nt_columns(
+        c: &mut [f32],
+        c_row_base: usize,
+        a: &[f32],
+        b: &[f32],
+        rows: usize,
+        n: usize,
+        k: usize,
+        j0: usize,
+        j1: usize,
+    ) {
+        // Multiple of the 6-row tile so block boundaries never split a tile:
+        // tile membership (and therefore the FMA vs scalar path per row) must
+        // match `nt_rows` exactly for bit-identical results.
+        const ROW_BLOCK: usize = 252;
+        // Safety: guaranteed by the caller contract (see module docs).
+        unsafe {
+            let a_ptr = a.as_ptr();
+            let b_ptr = b.as_ptr();
+            let c_ptr = c.as_mut_ptr();
+            let rows6 = rows - rows % 6;
+            let n2 = n - n % 2;
+            let j_end = j1.min(n);
+            // Full 2-column tiles cover `[j0, j_full)`; the odd tail column
+            // (only reachable by the slice that ends at an odd `n`) runs
+            // scalar below.
+            let j_full = j_end.min(n2);
+            let mut ib = 0;
+            while ib < rows6 {
+                let i_end = (ib + ROW_BLOCK).min(rows6);
+                let mut jt = j0;
+                while jt < j_full {
+                    let mut r = ib;
+                    while r < i_end {
+                        let mut acc = [[_mm256_setzero_ps(); 2]; 6];
+                        let mut l = 0;
+                        while l + TILE <= k {
+                            let bv0 = _mm256_loadu_ps(b_ptr.add(jt * k + l));
+                            let bv1 = _mm256_loadu_ps(b_ptr.add((jt + 1) * k + l));
+                            for q in 0..6 {
+                                let av = _mm256_loadu_ps(a_ptr.add((r + q) * k + l));
+                                acc[q][0] = _mm256_fmadd_ps(av, bv0, acc[q][0]);
+                                acc[q][1] = _mm256_fmadd_ps(av, bv1, acc[q][1]);
+                            }
+                            l += TILE;
+                        }
+                        for q in 0..6 {
+                            for (col, acc_c) in acc[q].iter().enumerate() {
+                                let mut sum = hsum_ps(*acc_c);
+                                for t in l..k {
+                                    sum += a[(r + q) * k + t] * b[(jt + col) * k + t];
+                                }
+                                *c_ptr.add((c_row_base + r + q) * n + jt + col) = sum;
+                            }
+                        }
+                        r += 6;
+                    }
+                    jt += 2;
+                }
+                // Odd column edge within this slice's range.
+                for j in j_full..j_end {
+                    for i in ib..i_end {
+                        let mut sum = 0.0f32;
+                        for l in 0..k {
+                            sum += a[i * k + l] * b[j * k + l];
+                        }
+                        *c_ptr.add((c_row_base + i) * n + j) = sum;
+                    }
+                }
+                ib += ROW_BLOCK;
+            }
+            // Global row edge (same scalar path as `nt_rows`).
+            for i in rows6..rows {
+                for j in j0..j_end {
+                    let mut sum = 0.0f32;
+                    for l in 0..k {
+                        sum += a[i * k + l] * b[j * k + l];
+                    }
+                    *c_ptr.add((c_row_base + i) * n + j) = sum;
+                }
+            }
+        }
+    }
+
+    /// Fixed horizontal-sum tree for one 8-lane accumulator (deterministic
+    /// lane pairing, no reassociation variability).
+    #[inline]
+    unsafe fn hsum_ps(v: __m256) -> f32 {
+        // Safety: caller guarantees `avx2` (and `fma` for the surrounding
+        // kernel); this helper only runs inside those kernels.
+        unsafe {
+            let lo = _mm256_castps256_ps128(v);
+            let hi = _mm256_extractf128_ps(v, 1);
+            let s = _mm_add_ps(lo, hi);
+            let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+            let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 0x55));
+            _mm_cvtss_f32(s)
+        }
+    }
+
+    /// `c[l, j] = sum_i a[i, l] * g[i, j]` for output rows `[l0, l1)`.
+    /// 6x16 register tiles; loop order is `jt` outer, `lt` middle, `i` inner
+    /// in blocks of `IB = 128`: the `a` column tile (`m` lines of 64 B, one
+    /// per `i`) stays L1-resident across the whole `lt` sweep, and the `g`
+    /// slice for one `jt` tile (`m` x 64 B) stays L2-resident across `lt`.
+    /// The first `i` block writes its tile, later blocks read-modify-write,
+    /// so every output element still ends up written exactly once per tile
+    /// visit (partial sums fold in fixed order: deterministic).
+    ///
+    /// Safety: the process probe must have confirmed `avx2` and `fma`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn wgrad_rows(
+        c: &mut [f32],
+        c_row_base: usize,
+        a: &[f32],
+        g: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+        l0: usize,
+        l1: usize,
+    ) {
+        const IB: usize = 128;
+        // Safety: guaranteed by the caller contract (see module docs).
+        unsafe {
+            let a_ptr = a.as_ptr();
+            let g_ptr = g.as_ptr();
+            let c_ptr = c.as_mut_ptr();
+            let span = l1 - l0;
+            let span6 = span - span % 6;
+            let n16 = n - n % 16;
+            let mut jt = 0;
+            while jt < n16 {
+                let mut lt = 0;
+                while lt < span6 {
+                    for (block, ib) in (0..m).step_by(IB).enumerate() {
+                        let i_end = (ib + IB).min(m);
+                        let mut acc = [[_mm256_setzero_ps(); 2]; 6];
+                        for i in ib..i_end {
+                            let gv0 = _mm256_loadu_ps(g_ptr.add(i * n + jt));
+                            let gv1 = _mm256_loadu_ps(g_ptr.add(i * n + jt + 8));
+                            let a_row = a_ptr.add(i * k + l0 + lt);
+                            for r in 0..6 {
+                                let av = _mm256_broadcast_ss(&*a_row.add(r));
+                                acc[r][0] = _mm256_fmadd_ps(av, gv0, acc[r][0]);
+                                acc[r][1] = _mm256_fmadd_ps(av, gv1, acc[r][1]);
+                            }
+                        }
+                        for r in 0..6 {
+                            let slot0 = c_ptr.add((c_row_base + lt + r) * n + jt);
+                            let slot1 = c_ptr.add((c_row_base + lt + r) * n + jt + 8);
+                            if block == 0 {
+                                _mm256_storeu_ps(slot0, acc[r][0]);
+                                _mm256_storeu_ps(slot1, acc[r][1]);
+                            } else {
+                                _mm256_storeu_ps(
+                                    slot0,
+                                    _mm256_add_ps(_mm256_loadu_ps(slot0), acc[r][0]),
+                                );
+                                _mm256_storeu_ps(
+                                    slot1,
+                                    _mm256_add_ps(_mm256_loadu_ps(slot1), acc[r][1]),
+                                );
+                            }
+                        }
+                    }
+                    lt += 6;
+                }
+                jt += 16;
+            }
+            // Column edge for the full-tile rows.
+            for l in 0..span6 {
+                for j in n16..n {
+                    let mut sum = 0.0f32;
+                    for i in 0..m {
+                        sum += a[i * k + l0 + l] * g[i * n + j];
+                    }
+                    *c_ptr.add((c_row_base + l) * n + j) = sum;
+                }
+            }
+            // Row edge.
+            for r in span6..span {
+                for j in 0..n {
+                    let mut sum = 0.0f32;
+                    for i in 0..m {
+                        sum += a[i * k + l0 + r] * g[i * n + j];
+                    }
+                    *c_ptr.add((c_row_base + r) * n + j) = sum;
+                }
+            }
+        }
+    }
+}
+
+/// AVX-512 GEMM tier: same loop nests and tile geometry as the FMA tier but
+/// with 16-lane zmm accumulators (32 zmm registers). Register tiles stay at
+/// 6 rows x 2 vectors (12 accumulators + 2 operand vectors + 1 broadcast
+/// ~ 15 zmm), well inside the 32-register file, so the wider vectors double
+/// the FLOPs per FMA without spilling. The tier keeps its own horizontal-sum
+/// tree (`_mm512_reduce_add_ps`, a fixed d8-first balanced reduction in
+/// rustc's lowering), so results are deterministic and thread-count
+/// independent within the tier but not bit-identical to the AVX2 tier.
+#[cfg(target_arch = "x86_64")]
+mod avx512 {
+    use super::KB;
+    use std::arch::x86_64::*;
+
+    /// 16 f32 lanes per zmm register.
+    const TILE: usize = 16;
+
+    /// Fixed horizontal-sum tree for one 16-lane accumulator. rustc lowers
+    /// `_mm512_reduce_add_ps` to a deterministic pairwise (d8-first) shuffle
+    /// tree - no reassociation variability, verified empirically against a
+    /// hand-written balanced tree over 100k random inputs.
+    #[inline]
+    unsafe fn hsum_ps(v: __m512) -> f32 {
+        // Safety: caller guarantees `avx512f`.
+        unsafe { _mm512_reduce_add_ps(v) }
+    }
+
+    /// AVX-512 twin of `fma::nn_rows`: `c[i, j] = sum_l a[i, l] * b[l, j]`
+    /// with 6x32 register tiles (two zmm accumulators per row). Same loop
+    /// nest (`k-block -> 48-row block -> column tile -> row tile`), same
+    /// KB=512 k-blocking, same per-element accumulation order over `l`, and
+    /// the same scalar edge sweep - only the vector width differs.
+    ///
+    /// Safety: the process probe must have confirmed `avx512f`.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn nn_rows(
+        c: &mut [f32],
+        c_row_base: usize,
+        a: &[f32],
+        b: &[f32],
+        rows: usize,
+        k: usize,
+        n: usize,
+    ) {
+        // Safety: guaranteed by the caller contract (see module docs).
+        unsafe {
+            let a_ptr = a.as_ptr();
+            let b_ptr = b.as_ptr();
+            let c_ptr = c.as_mut_ptr();
+            let rows6 = rows - rows % 6;
+            let n32 = n - n % 32;
+            const ROW_BLOCK: usize = 48; // row tiles; multiple of 6
+            let mut kb = 0;
+            while kb < k {
+                let k_end = KB.min(k - kb);
+                let rmw = kb != 0;
+                let mut itb = 0;
+                while itb < rows6 {
+                    let ib_end = (itb + ROW_BLOCK).min(rows6);
+                    let mut jt = 0;
+                    while jt < n32 {
+                        let mut it = itb;
+                        while it < ib_end {
+                            let mut acc = [[_mm512_setzero_ps(); 2]; 6];
+                            for l in kb..kb + k_end {
+                                let bv0 = _mm512_loadu_ps(b_ptr.add(l * n + jt));
+                                let bv1 = _mm512_loadu_ps(b_ptr.add(l * n + jt + 16));
+                                for r in 0..6 {
+                                    let av = _mm512_set1_ps(*a_ptr.add((it + r) * k + l));
+                                    acc[r][0] = _mm512_fmadd_ps(av, bv0, acc[r][0]);
+                                    acc[r][1] = _mm512_fmadd_ps(av, bv1, acc[r][1]);
+                                }
+                            }
+                            for r in 0..6 {
+                                let slot0 = c_ptr.add((c_row_base + it + r) * n + jt);
+                                let slot1 = c_ptr.add((c_row_base + it + r) * n + jt + 16);
+                                if rmw {
+                                    _mm512_storeu_ps(
+                                        slot0,
+                                        _mm512_add_ps(_mm512_loadu_ps(slot0), acc[r][0]),
+                                    );
+                                    _mm512_storeu_ps(
+                                        slot1,
+                                        _mm512_add_ps(_mm512_loadu_ps(slot1), acc[r][1]),
+                                    );
+                                } else {
+                                    _mm512_storeu_ps(slot0, acc[r][0]);
+                                    _mm512_storeu_ps(slot1, acc[r][1]);
+                                }
+                            }
+                            it += 6;
+                        }
+                        jt += 32;
+                    }
+                    itb += ROW_BLOCK;
+                }
+                // Edge region: everything the full tiles did not cover.
+                for i in 0..rows {
+                    let j_start = if i >= rows6 { 0 } else { n32 };
+                    for j in j_start..n {
+                        let slot = (c_row_base + i) * n + j;
+                        let mut sum = if rmw { c[slot] } else { 0.0 };
+                        for l in kb..kb + k_end {
+                            sum += a[i * k + l] * b[l * n + j];
+                        }
+                        c[slot] = sum;
+                    }
+                }
+                kb += k_end;
+            }
+        }
+    }
+
+    /// AVX-512 twin of `fma::nt_rows`: 6x2 tiles of 16-lane k-vector
+    /// accumulators (12 zmm), 16-lane `k` sweep, scalar `k` tail.
+    ///
+    /// Safety: the process probe must have confirmed `avx512f`.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn nt_rows(
+        c: &mut [f32],
+        c_row_base: usize,
+        a: &[f32],
+        b: &[f32],
+        rows: usize,
+        n: usize,
+        k: usize,
+    ) {
+        // Safety: guaranteed by the caller contract (see module docs).
+        unsafe {
+            let a_ptr = a.as_ptr();
+            let b_ptr = b.as_ptr();
+            let c_ptr = c.as_mut_ptr();
+            let rows6 = rows - rows % 6;
+            let n2 = n - n % 2;
+            let mut it = 0;
+            while it < rows6 {
+                let mut jt = 0;
+                while jt < n2 {
+                    let mut acc = [[_mm512_setzero_ps(); 2]; 6];
+                    let mut l = 0;
+                    while l + TILE <= k {
+                        let bv0 = _mm512_loadu_ps(b_ptr.add(jt * k + l));
+                        let bv1 = _mm512_loadu_ps(b_ptr.add((jt + 1) * k + l));
+                        for r in 0..6 {
+                            let av = _mm512_loadu_ps(a_ptr.add((it + r) * k + l));
+                            acc[r][0] = _mm512_fmadd_ps(av, bv0, acc[r][0]);
+                            acc[r][1] = _mm512_fmadd_ps(av, bv1, acc[r][1]);
+                        }
+                        l += TILE;
+                    }
+                    for r in 0..6 {
+                        for (col, acc_c) in acc[r].iter().enumerate() {
+                            let mut sum = hsum_ps(*acc_c);
+                            for t in l..k {
+                                sum += a[(it + r) * k + t] * b[(jt + col) * k + t];
+                            }
+                            *c_ptr.add((c_row_base + it + r) * n + jt + col) = sum;
+                        }
+                    }
+                    jt += 2;
+                }
+                // Column edge for the full-tile rows.
+                for r in 0..6 {
+                    for j in n2..n {
+                        let mut sum = 0.0f32;
+                        for l in 0..k {
+                            sum += a[(it + r) * k + l] * b[j * k + l];
+                        }
+                        *c_ptr.add((c_row_base + it + r) * n + j) = sum;
+                    }
+                }
+                it += 6;
+            }
+            // Row edge.
+            for i in rows6..rows {
+                for j in 0..n {
+                    let mut sum = 0.0f32;
+                    for l in 0..k {
+                        sum += a[i * k + l] * b[j * k + l];
+                    }
+                    *c_ptr.add((c_row_base + i) * n + j) = sum;
+                }
+            }
+        }
+    }
+
+    /// AVX-512 twin of `fma::nt_columns`: same packed-panel column
+    /// partitioning contract (`[j0, j1)` disjoint slices, `ROW_BLOCK = 252`),
+    /// 16-lane accumulators, scalar odd-column edge.
+    ///
+    /// Safety: the process probe must have confirmed `avx512f`; the caller
+    /// must partition `[j0, j1)` disjointly across threads.
+    #[target_feature(enable = "avx512f")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn nt_columns(
+        c: &mut [f32],
+        c_row_base: usize,
+        a: &[f32],
+        b: &[f32],
+        rows: usize,
+        n: usize,
+        k: usize,
+        j0: usize,
+        j1: usize,
+    ) {
+        const ROW_BLOCK: usize = 252;
+        // Safety: guaranteed by the caller contract (see module docs).
+        unsafe {
+            let a_ptr = a.as_ptr();
+            let b_ptr = b.as_ptr();
+            let c_ptr = c.as_mut_ptr();
+            let rows6 = rows - rows % 6;
+            let n2 = n - n % 2;
+            let j_end = j1.min(n);
+            let j_full = j_end.min(n2);
+            let mut ib = 0;
+            while ib < rows6 {
+                let i_end = (ib + ROW_BLOCK).min(rows6);
+                let mut jt = j0;
+                while jt < j_full {
+                    let mut r = ib;
+                    while r < i_end {
+                        let mut acc = [[_mm512_setzero_ps(); 2]; 6];
+                        let mut l = 0;
+                        while l + TILE <= k {
+                            let bv0 = _mm512_loadu_ps(b_ptr.add(jt * k + l));
+                            let bv1 = _mm512_loadu_ps(b_ptr.add((jt + 1) * k + l));
+                            for q in 0..6 {
+                                let av = _mm512_loadu_ps(a_ptr.add((r + q) * k + l));
+                                acc[q][0] = _mm512_fmadd_ps(av, bv0, acc[q][0]);
+                                acc[q][1] = _mm512_fmadd_ps(av, bv1, acc[q][1]);
+                            }
+                            l += TILE;
+                        }
+                        for q in 0..6 {
+                            for (col, acc_c) in acc[q].iter().enumerate() {
+                                let mut sum = hsum_ps(*acc_c);
+                                for t in l..k {
+                                    sum += a[(r + q) * k + t] * b[(jt + col) * k + t];
+                                }
+                                *c_ptr.add((c_row_base + r + q) * n + jt + col) = sum;
+                            }
+                        }
+                        r += 6;
+                    }
+                    jt += 2;
+                }
+                // Odd column edge within this slice's range.
+                for j in j_full..j_end {
+                    for i in ib..i_end {
+                        let mut sum = 0.0f32;
+                        for l in 0..k {
+                            sum += a[i * k + l] * b[j * k + l];
+                        }
+                        *c_ptr.add((c_row_base + i) * n + j) = sum;
+                    }
+                }
+                ib += ROW_BLOCK;
+            }
+            // Global row edge (same scalar path as `nt_rows`).
+            for i in rows6..rows {
+                for j in j0..j_end {
+                    let mut sum = 0.0f32;
+                    for l in 0..k {
+                        sum += a[i * k + l] * b[j * k + l];
+                    }
+                    *c_ptr.add((c_row_base + i) * n + j) = sum;
+                }
+            }
+        }
+    }
+
+    /// AVX-512 twin of `fma::wgrad_rows`: 6x2 tiles of 16-lane accumulators
+    /// over the outer-product form, first `i` block writes, later blocks
+    /// read-modify-write - same fixed partial-sum fold order as the AVX2
+    /// tier.
+    ///
+    /// Safety: the process probe must have confirmed `avx512f`.
+    #[target_feature(enable = "avx512f")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn wgrad_rows(
+        c: &mut [f32],
+        c_row_base: usize,
+        a: &[f32],
+        g: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+        l0: usize,
+        l1: usize,
+    ) {
+        const IB: usize = 128;
+        // Safety: guaranteed by the caller contract (see module docs).
+        unsafe {
+            let a_ptr = a.as_ptr();
+            let g_ptr = g.as_ptr();
+            let c_ptr = c.as_mut_ptr();
+            let span = l1 - l0;
+            let span6 = span - span % 6;
+            let n32 = n - n % 32;
+            let mut jt = 0;
+            while jt < n32 {
+                let mut lt = 0;
+                while lt < span6 {
+                    for (block, ib) in (0..m).step_by(IB).enumerate() {
+                        let i_end = (ib + IB).min(m);
+                        let mut acc = [[_mm512_setzero_ps(); 2]; 6];
+                        for i in ib..i_end {
+                            let gv0 = _mm512_loadu_ps(g_ptr.add(i * n + jt));
+                            let gv1 = _mm512_loadu_ps(g_ptr.add(i * n + jt + 16));
+                            let a_row = a_ptr.add(i * k + l0 + lt);
+                            for r in 0..6 {
+                                let av = _mm512_set1_ps(*a_row.add(r));
+                                acc[r][0] = _mm512_fmadd_ps(av, gv0, acc[r][0]);
+                                acc[r][1] = _mm512_fmadd_ps(av, gv1, acc[r][1]);
+                            }
+                        }
+                        for r in 0..6 {
+                            let slot0 = c_ptr.add((c_row_base + lt + r) * n + jt);
+                            let slot1 = c_ptr.add((c_row_base + lt + r) * n + jt + 16);
+                            if block == 0 {
+                                _mm512_storeu_ps(slot0, acc[r][0]);
+                                _mm512_storeu_ps(slot1, acc[r][1]);
+                            } else {
+                                _mm512_storeu_ps(
+                                    slot0,
+                                    _mm512_add_ps(_mm512_loadu_ps(slot0), acc[r][0]),
+                                );
+                                _mm512_storeu_ps(
+                                    slot1,
+                                    _mm512_add_ps(_mm512_loadu_ps(slot1), acc[r][1]),
+                                );
+                            }
+                        }
+                    }
+                    lt += 6;
+                }
+                jt += 32;
+            }
+            // Column edge for the full-tile rows.
+            for l in 0..span6 {
+                for j in n32..n {
+                    let mut sum = 0.0f32;
+                    for i in 0..m {
+                        sum += a[i * k + l0 + l] * g[i * n + j];
+                    }
+                    *c_ptr.add((c_row_base + l) * n + j) = sum;
+                }
+            }
+            // Row edge.
+            for r in span6..span {
+                for j in 0..n {
+                    let mut sum = 0.0f32;
+                    for i in 0..m {
+                        sum += a[i * k + l0 + r] * g[i * n + j];
+                    }
+                    *c_ptr.add((c_row_base + r) * n + j) = sum;
+                }
+            }
+        }
+    }
+}
+
+/// FMA fast path for `batched_nn_rows`. Returns `false` when the tier is off,
+/// in which case the caller runs its legacy path.
+pub(super) fn batched_nn(
+    out: &mut [f32],
+    a: &[f32],
+    b: &[f32],
+    batches: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> bool {
+    if !fma_enabled() {
+        return false;
+    }
+    let rows = batches * m;
+    if rows == 0 || n == 0 || k == 0 || batches == 0 || m == 0 {
+        out.fill(0.0);
+        return true;
+    }
+    let min_rows = min_rows_for(k * n);
+    let use_512 = avx512_enabled();
+    for_each_chunk_mut(out, min_rows * n, |start, chunk| {
+        let first_row = start / n;
+        let end = first_row + chunk.len() / n;
+        let mut r = first_row;
+        while r < end {
+            let o = r / m;
+            let seg_end = ((o + 1) * m).min(end);
+            let i0 = r - o * m;
+            // Safety: `fma_enabled()` probed `avx2` and `fma`; when
+            // `use_512`, `avx512_enabled()` additionally probed `avx512f`.
+            unsafe {
+                if use_512 {
+                    avx512::nn_rows(
+                        chunk,
+                        r - first_row,
+                        &a[(o * m + i0) * k..],
+                        &b[o * k * n..],
+                        seg_end - r,
+                        k,
+                        n,
+                    );
+                } else {
+                    fma::nn_rows(
+                        chunk,
+                        r - first_row,
+                        &a[(o * m + i0) * k..],
+                        &b[o * k * n..],
+                        seg_end - r,
+                        k,
+                        n,
+                    );
+                }
+            }
+            r = seg_end;
+        }
+    });
+    true
+}
+
+/// FMA fast path for `out[batches, m, n] = a[batches, m, k] x b[batches, n, k]^T`.
+pub(super) fn batched_nt(
+    out: &mut [f32],
+    a: &[f32],
+    b: &[f32],
+    batches: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> bool {
+    if !fma_enabled() {
+        return false;
+    }
+    let rows = batches * m;
+    if rows == 0 || n == 0 || k == 0 || batches == 0 || m == 0 {
+        out.fill(0.0);
+        return true;
+    }
+    // NOTE: a transpose-to-nn fast path (b -> [k, n], then the nn kernel)
+    // was measured A/B and did NOT win for the CE shape (k=256, n=32768):
+    // the nn sweep re-reads all of `b` per row tile from L3/DRAM regardless
+    // of layout, so the transpose pass is pure overhead. The direct kernel
+    // below stays.
+    //
+    // Packed-panel fast path for huge-`b` shapes (the tied-CE logits matmul:
+    // k=256, n=32768 -> `b` is a 32 MB table). The row-chunked kernel above
+    // re-reads ALL of `b` once per 6-row tile (~170 full 32 MB passes on the
+    // CE shape, ~5+ GB of L3/DRAM traffic - the measured bottleneck at
+    // 124 ms/op / 138 GFLOPS). Instead, partition COLUMNS across threads
+    // (disjoint even slices; the last slice absorbs an odd tail) and block
+    // rows inside `nt_columns`, so every `b` element is read ~rows/256 times
+    // instead of ~rows/6. Small shapes (MLP/attention) never reach the
+    // 16 MB threshold and keep the exact legacy path.
+    let b_bytes = n.saturating_mul(k).saturating_mul(4);
+    if b_bytes >= 16 * 1024 * 1024 && m >= 256 {
+        let threads = parallel_threads();
+        let tiles_total = n / 2; // 2-column tiles; odd tail handled in-kernel
+        let slices = (threads / batches).clamp(1, tiles_total.max(1));
+        let per_slice = tiles_total.div_ceil(slices);
+        let a_ptr = SendPtr(a.as_ptr().cast_mut());
+        let b_ptr = SendPtr(b.as_ptr().cast_mut());
+        let c_ptr = SendPtr(out.as_mut_ptr());
+        std::thread::scope(|scope| {
+            let use_512 = avx512_enabled();
+            for o in 0..batches {
+                for s in 0..slices {
+                    let t0 = s * per_slice;
+                    if t0 >= tiles_total {
+                        break;
+                    }
+                    let t1 = ((s + 1) * per_slice).min(tiles_total);
+                    let j0 = t0 * 2;
+                    // The last slice absorbs the odd tail column (if any).
+                    let j1 = if s == slices - 1 { n } else { t1 * 2 };
+                    scope.spawn(move || {
+                        // Safety: each task touches a disjoint column range of
+                        // batch `o`'s output rows and its own `b` batch slice;
+                        // the probe confirmed avx2+fma (and avx512f when
+                        // `use_512`).
+                        unsafe {
+                            if use_512 {
+                                avx512::nt_columns(
+                                    std::slice::from_raw_parts_mut(
+                                        c_ptr.get().add(o * m * n),
+                                        m * n,
+                                    ),
+                                    0,
+                                    std::slice::from_raw_parts(a_ptr.get().add(o * m * k), m * k),
+                                    std::slice::from_raw_parts(b_ptr.get().add(o * n * k), n * k),
+                                    m,
+                                    n,
+                                    k,
+                                    j0,
+                                    j1,
+                                );
+                            } else {
+                                fma::nt_columns(
+                                    std::slice::from_raw_parts_mut(
+                                        c_ptr.get().add(o * m * n),
+                                        m * n,
+                                    ),
+                                    0,
+                                    std::slice::from_raw_parts(a_ptr.get().add(o * m * k), m * k),
+                                    std::slice::from_raw_parts(b_ptr.get().add(o * n * k), n * k),
+                                    m,
+                                    n,
+                                    k,
+                                    j0,
+                                    j1,
+                                );
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        return true;
+    }
+    let min_rows = min_rows_for(k * n);
+    let use_512 = avx512_enabled();
+    for_each_chunk_mut(out, min_rows * n, |start, chunk| {
+        let first_row = start / n;
+        let end = first_row + chunk.len() / n;
+        let mut r = first_row;
+        while r < end {
+            let o = r / m;
+            let seg_end = ((o + 1) * m).min(end);
+            let i0 = r - o * m;
+            // Safety: `fma_enabled()` probed `avx2` and `fma`; when
+            // `use_512`, `avx512_enabled()` additionally probed `avx512f`.
+            unsafe {
+                if use_512 {
+                    avx512::nt_rows(
+                        chunk,
+                        r - first_row,
+                        &a[(o * m + i0) * k..],
+                        &b[o * n * k..],
+                        seg_end - r,
+                        n,
+                        k,
+                    );
+                } else {
+                    fma::nt_rows(
+                        chunk,
+                        r - first_row,
+                        &a[(o * m + i0) * k..],
+                        &b[o * n * k..],
+                        seg_end - r,
+                        n,
+                        k,
+                    );
+                }
+            }
+            r = seg_end;
+        }
+    });
+    true
+}
+
+/// FMA fast path for `out[batches, k, n] = sum_i a[batches, i, k] (x) g[batches, i, n]`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn batched_wgrad(
+    out: &mut [f32],
+    a: &[f32],
+    g: &[f32],
+    batches: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> bool {
+    if !fma_enabled() {
+        return false;
+    }
+    let rows = batches * k;
+    if rows == 0 || n == 0 || m == 0 || batches == 0 || k == 0 {
+        out.fill(0.0);
+        return true;
+    }
+    // Tall-`m` fast path: the outer-product kernel is load-bound (6 scalar
+    // `a` broadcasts + 2 `g` loads feed 12 FMAs per lane step). Materializing
+    // `a^T` per batch (one extra streaming pass over `a`) turns the op into
+    // the `nn` shape, whose kernel sustains ~2-3x the throughput - a clear
+    // win whenever the `a` pass is small next to the FLOPs (m x k x n).
+    if m >= 128 {
+        let mut at = vec![0.0f32; batches * m * k];
+        // One parallel region for ALL batches (see `transpose_f32_batched`:
+        // per-batch spawning measured ~7.8 ms of spawn overhead on the
+        // attention backward shape alone).
+        transpose_f32_batched(&mut at, a, batches, m, k);
+        return batched_nn(out, &at, g, batches, k, m, n);
+    }
+    let min_rows = min_rows_for(m * n);
+    let use_512 = avx512_enabled();
+    for_each_chunk_mut(out, min_rows * n, |start, chunk| {
+        let first_row = start / n;
+        let end = first_row + chunk.len() / n;
+        let mut r = first_row;
+        while r < end {
+            let o = r / k;
+            let seg_end = ((o + 1) * k).min(end);
+            let l0 = r - o * k;
+            // Safety: `fma_enabled()` probed `avx2` and `fma`; when
+            // `use_512`, `avx512_enabled()` additionally probed `avx512f`.
+            unsafe {
+                if use_512 {
+                    avx512::wgrad_rows(
+                        chunk,
+                        r - first_row,
+                        &a[o * m * k..],
+                        &g[o * m * n..],
+                        m,
+                        k,
+                        n,
+                        l0,
+                        seg_end - o * k,
+                    );
+                } else {
+                    fma::wgrad_rows(
+                        chunk,
+                        r - first_row,
+                        &a[o * m * k..],
+                        &g[o * m * n..],
+                        m,
+                        k,
+                        n,
+                        l0,
+                        seg_end - o * k,
+                    );
+                }
+            }
+            r = seg_end;
+        }
+    });
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn nt_columns_matches_nt_rows_bitwise_all_partitions() {
+        if !super::fma_enabled() {
+            return;
+        }
+        // rows exercise 6-row tiles, block edges (256), and the row tail;
+        // n exercises even widths, 2-column tile edges, and the odd tail.
+        for (rows, n, k) in [
+            (12usize, 8usize, 16usize),
+            (13, 9, 17),
+            (256, 64, 256),
+            (257, 33, 24),
+            (300, 7, 40),
+            (1024, 32768, 256),
+        ] {
+            let mut state = 11u64;
+            let mut next = move || {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) as f32 / u32::MAX as f32 - 0.5
+            };
+            let a: Vec<f32> = (0..rows * k).map(|_| next()).collect();
+            let b: Vec<f32> = (0..n * k).map(|_| next()).collect();
+            let mut reference = vec![0.0f32; rows * n];
+            // Safety: fma_enabled() probed avx2 and fma.
+            unsafe {
+                super::fma::nt_rows(&mut reference, 0, &a, &b, rows, n, k);
+            }
+            for slices in [1usize, 2, 3, 5, 8] {
+                let mut out = vec![0.0f32; rows * n];
+                let tiles_total = n / 2;
+                let per_slice = tiles_total.div_ceil(slices);
+                let real_slices = tiles_total.div_ceil(per_slice);
+                for s in 0..real_slices {
+                    let t0 = s * per_slice;
+                    let t1 = ((s + 1) * per_slice).min(tiles_total);
+                    let j0 = t0 * 2;
+                    let j1 = if s == real_slices - 1 { n } else { t1 * 2 };
+                    // Safety: disjoint column slices, one at a time here.
+                    unsafe {
+                        super::fma::nt_columns(&mut out, 0, &a, &b, rows, n, k, j0, j1);
+                    }
+                }
+                assert_eq!(out, reference, "rows={rows} n={n} k={k} slices={slices}");
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx512_nt_columns_matches_nt_rows_bitwise_all_partitions() {
+        if !super::avx512_enabled() {
+            return;
+        }
+        // Same partition matrix as the AVX2-tier bitwise test: both kernels
+        // run in the SAME tier, so their tile membership and accumulation
+        // order must agree bit-for-bit on every slice split.
+        for (rows, n, k) in [
+            (12usize, 8usize, 16usize),
+            (13, 9, 17),
+            (256, 64, 256),
+            (257, 33, 24),
+            (300, 7, 40),
+        ] {
+            let mut state = 11u64;
+            let mut next = move || {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) as f32 / u32::MAX as f32 - 0.5
+            };
+            let a: Vec<f32> = (0..rows * k).map(|_| next()).collect();
+            let b: Vec<f32> = (0..n * k).map(|_| next()).collect();
+            let mut reference = vec![0.0f32; rows * n];
+            // Safety: avx512_enabled() probed avx512f.
+            unsafe {
+                super::avx512::nt_rows(&mut reference, 0, &a, &b, rows, n, k);
+            }
+            for slices in [1usize, 2, 3, 5, 8] {
+                let mut out = vec![0.0f32; rows * n];
+                let tiles_total = n / 2;
+                let per_slice = tiles_total.div_ceil(slices);
+                let real_slices = tiles_total.div_ceil(per_slice);
+                for s in 0..real_slices {
+                    let t0 = s * per_slice;
+                    let t1 = ((s + 1) * per_slice).min(tiles_total);
+                    let j0 = t0 * 2;
+                    let j1 = if s == real_slices - 1 { n } else { t1 * 2 };
+                    // Safety: disjoint column slices, one at a time here.
+                    unsafe {
+                        super::avx512::nt_columns(&mut out, 0, &a, &b, rows, n, k, j0, j1);
+                    }
+                }
+                assert_eq!(out, reference, "rows={rows} n={n} k={k} slices={slices}");
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx512_kernels_match_scalar_reference_within_tolerance() {
+        if !super::avx512_enabled() {
+            return;
+        }
+        let mut state = 77u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32 - 0.5
+        };
+        // Shapes exercise: full tiles, 6-row tails, 32-column tails, odd n,
+        // k tails (k not a multiple of 16), and the k-block boundary (k=600
+        // > KB=512).
+        for (rows, k, n) in [
+            (12usize, 16usize, 40usize),
+            (13, 17, 33),
+            (48, 256, 64),
+            (7, 600, 9),
+            (19, 130, 70),
+        ] {
+            let a: Vec<f32> = (0..rows * k).map(|_| next()).collect();
+            let b_nn: Vec<f32> = (0..k * n).map(|_| next()).collect();
+            let b_nt: Vec<f32> = (0..n * k).map(|_| next()).collect();
+            let g: Vec<f32> = (0..rows * n).map(|_| next()).collect();
+
+            // nn
+            let mut out = vec![0.0f32; rows * n];
+            // Safety: avx512_enabled() probed avx512f.
+            unsafe {
+                super::avx512::nn_rows(&mut out, 0, &a, &b_nn, rows, k, n);
+            }
+            let mut want = vec![0.0f32; rows * n];
+            for i in 0..rows {
+                for j in 0..n {
+                    let mut sum = 0.0f32;
+                    for l in 0..k {
+                        sum += a[i * k + l] * b_nn[l * n + j];
+                    }
+                    want[i * n + j] = sum;
+                }
+            }
+            for (got, exp) in out.iter().zip(&want) {
+                assert!((got - exp).abs() <= 1e-3 * exp.abs().max(1.0) + 1e-4);
+            }
+
+            // nt
+            let mut out_t = vec![0.0f32; rows * n];
+            // Safety: avx512_enabled() probed avx512f.
+            unsafe {
+                super::avx512::nt_rows(&mut out_t, 0, &a, &b_nt, rows, n, k);
+            }
+            for i in 0..rows {
+                for j in 0..n {
+                    let mut sum = 0.0f32;
+                    for l in 0..k {
+                        sum += a[i * k + l] * b_nt[j * k + l];
+                    }
+                    assert!(
+                        (out_t[i * n + j] - sum).abs() <= 1e-3 * sum.abs().max(1.0) + 1e-4,
+                        "nt rows={rows} k={k} n={n} i={i} j={j}"
+                    );
+                }
+            }
+
+            // wgrad: c[l, j] = sum_i a[i, l] * g[i, j]
+            let mut out_w = vec![0.0f32; k * n];
+            // Safety: avx512_enabled() probed avx512f.
+            unsafe {
+                super::avx512::wgrad_rows(&mut out_w, 0, &a, &g, rows, k, n, 0, k);
+            }
+            for l in 0..k {
+                for j in 0..n {
+                    let mut sum = 0.0f32;
+                    for i in 0..rows {
+                        sum += a[i * k + l] * g[i * n + j];
+                    }
+                    assert!(
+                        (out_w[l * n + j] - sum).abs() <= 1e-3 * sum.abs().max(1.0) + 1e-4,
+                        "wgrad rows={rows} k={k} n={n} l={l} j={j}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx512_dispatch_is_deterministic_across_calls() {
+        if !super::avx512_enabled() {
+            return;
+        }
+        let mut state = 91u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32 - 0.5
+        };
+        let (batches, m, n, k) = (2usize, 300usize, 96usize, 130usize);
+        let a: Vec<f32> = (0..batches * m * k).map(|_| next()).collect();
+        let bt: Vec<f32> = (0..batches * n * k).map(|_| next()).collect();
+        let mut first = vec![0.0f32; batches * m * n];
+        let mut second = vec![0.0f32; batches * m * n];
+        assert!(super::batched_nt(&mut first, &a, &bt, batches, m, n, k));
+        assert!(super::batched_nt(&mut second, &a, &bt, batches, m, n, k));
+        assert_eq!(
+            first, second,
+            "batched_nt must be deterministic per process"
+        );
+    }
+
+    #[test]
+    fn transpose_f32_batched_matches_naive_reference() {
+        // m, k chosen to exercise full 8x8 tiles, edge rows, and edge cols.
+        for (m, k) in [
+            (16usize, 16usize),
+            (13, 41),
+            (8, 9),
+            (21, 8),
+            (1, 1),
+            (7, 33),
+        ] {
+            let src: Vec<f32> = (0..m * k).map(|v| v as f32 * 0.25 - 3.0).collect();
+            let mut out = vec![0.0f32; k * m];
+            transpose_f32_batched(&mut out, &src, 1, m, k);
+            for i in 0..m {
+                for l in 0..k {
+                    assert_eq!(out[l * m + i], src[i * k + l], "m={m} k={k} i={i} l={l}");
+                }
+            }
+        }
+    }
+}

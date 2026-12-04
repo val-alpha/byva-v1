@@ -209,7 +209,7 @@ pub fn forward(
             ),
         });
     }
-    if tokens.is_empty() || tokens.len() % config.seq_len != 0 {
+    if tokens.is_empty() || !tokens.len().is_multiple_of(config.seq_len) {
         return Err(TrainerError::DataInvalid {
             reason: format!(
                 "token count {} must be a positive multiple of seq_len {}",
@@ -223,12 +223,12 @@ pub fn forward(
             reason: format!("{} targets for {} tokens", targets.len(), tokens.len()),
         });
     }
-    if let Some(mask) = mask {
-        if mask.len() != targets.len() {
-            return Err(TrainerError::DataInvalid {
-                reason: format!("{} mask weights for {} targets", mask.len(), targets.len()),
-            });
-        }
+    if let Some(mask) = mask
+        && mask.len() != targets.len()
+    {
+        return Err(TrainerError::DataInvalid {
+            reason: format!("{} mask weights for {} targets", mask.len(), targets.len()),
+        });
     }
     let find = |name: &str| -> Result<NodeId, TrainerError> {
         let index = layout
