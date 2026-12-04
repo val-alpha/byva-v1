@@ -12,6 +12,7 @@
 //!   per parameter; because the sign and the ratio are both scale-free, no
 //!   bias correction is needed.
 
+use crate::parallel_threads;
 use thiserror::Error;
 
 /// Errors produced by optimizer construction and update steps.
@@ -176,13 +177,6 @@ pub struct AdamWState {
     pub v: Vec<f32>,
     /// Number of update steps taken.
     pub step: u64,
-}
-
-/// Threads available for elementwise-parallel updates (1 if unknown).
-fn parallel_threads() -> usize {
-    std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1)
 }
 
 /// One AdamW elementwise update pass over a disjoint slice. Each element's
@@ -783,5 +777,56 @@ mod tests {
             ),
             Err(OptimError::InvalidConfig { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod thread_determinism_tests {
+    use super::*;
+    use crate::set_forced_parallel_threads;
+
+    static THREAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The AdamW elementwise partition must be bit-identical for every
+    /// parallel width: each element's update touches only its own slot, so
+    /// chunk boundaries may never be observable in the output.
+    #[test]
+    fn adamw_step_bit_identical_across_thread_counts() {
+        let _guard = THREAD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let n = 300_000usize; // above the 262_144 parallel threshold
+        let config = AdamWConfig {
+            lr: 1e-3,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.01,
+        };
+
+        let run = |threads: usize| -> Vec<f32> {
+            set_forced_parallel_threads(threads);
+            let mut optimizer = AdamW::new(config.clone(), n).unwrap_or_else(|e| panic!("{e}"));
+            let mut params: Vec<f32> = (0..n).map(|i| (i as f32 * 0.001) - 100.0).collect();
+            let grads: Vec<f32> = (0..n).map(|i| ((i % 97) as f32) * 0.01 - 0.5).collect();
+            for _ in 0..3 {
+                optimizer
+                    .step(&mut params, &grads)
+                    .unwrap_or_else(|e| panic!("{e}"));
+            }
+            params
+        };
+
+        let baseline = run(1);
+        for &threads in &[2usize, 3, 5, 8, 16] {
+            let candidate = run(threads);
+            assert_eq!(
+                candidate, baseline,
+                "params differ at forced threads={threads}"
+            );
+        }
+        set_forced_parallel_threads(0);
+        let restored = run(0);
+        assert_eq!(restored, baseline, "params differ after hook restore");
     }
 }

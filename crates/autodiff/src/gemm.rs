@@ -19,6 +19,8 @@
 //! whole fast tier, `BYVA_TRAIN_FMA=0` keeps the bit-identical axpy tier
 //! while still allowing the blocked (non-FMA) cross-entropy path.
 
+use crate::parallel_threads;
+
 /// AVX-512 GEMM tier gate, resolved once per process. The 512-bit tier is a
 /// strict superset of the FMA tier's preconditions: it requires the FMA tier
 /// to be on (so `BYVA_TRAIN_FMA=0`/`BYVA_TRAIN_SIMD=0` also disable it), then
@@ -84,18 +86,15 @@ const KB: usize = 512;
 /// Register-tile width: 8 f32 lanes per ymm register.
 const TILE: usize = 8;
 
-/// Threads available for output-partitioned parallelism (1 if unknown).
-fn parallel_threads() -> usize {
-    std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1)
-}
-
-/// `*mut T` wrapper implementing `Send` for scope-thread tasks that write
-/// provably disjoint elements (see `transpose_f32_batched`).
+/// `*mut T` wrapper implementing `Send`/`Sync` for scope-thread tasks that
+/// write provably disjoint elements (see `transpose_f32_batched` and
+/// `for_each_row_range_aligned`). `Sync` only enables sharing the pointer
+/// value itself; every dereference stays the call site's responsibility and
+/// must keep the disjointness contract.
 #[derive(Clone, Copy)]
 struct SendPtr<T>(*mut T);
 unsafe impl<T> Send for SendPtr<T> {}
+unsafe impl<T> Sync for SendPtr<T> {}
 
 impl<T> SendPtr<T> {
     /// Method accessor (instead of field access) so closure capture keeps
@@ -259,42 +258,69 @@ unsafe fn transpose_block(
     }
 }
 
-/// Splits `buf` into contiguous chunks and runs `f(start, chunk)` on each,
-/// spawning threads only when the buffer is large enough to amortize the
-/// spawn. Chunks form a fixed partition of the buffer.
-fn for_each_chunk_mut<T: Send>(
-    buf: &mut [T],
-    min_chunk: usize,
-    f: impl Fn(usize, &mut [T]) + Sync + Send,
-) {
-    if buf.is_empty() {
-        return;
-    }
-    let min_chunk = min_chunk.max(1);
-    let threads = parallel_threads();
-    let chunk = if threads <= 1 || buf.len() <= min_chunk {
-        buf.len()
-    } else {
-        let per_thread = buf.len().div_ceil(threads);
-        per_thread.div_ceil(min_chunk) * min_chunk
-    };
-    if chunk >= buf.len() {
-        f(0, buf);
-        return;
-    }
-    let f_ref = &f;
-    std::thread::scope(|scope| {
-        for (index, piece) in buf.chunks_mut(chunk).enumerate() {
-            let start = index * chunk;
-            scope.spawn(move || f_ref(start, piece));
-        }
-    });
-}
-
 /// Rows per parallel task for a kernel whose per-row cost is `row_macs`
 /// multiply-accumulates: targets roughly 256k MACs per task.
 fn min_rows_for(row_macs: usize) -> usize {
     ((262_144 / row_macs.max(1)) + 1).clamp(1, 256)
+}
+
+/// Parallel map over output-row ranges aligned to the register kernels'
+/// batch-local 6-row tile grid (plus each batch's sub-6-row tail), so every
+/// row's vector-tile-vs-edge-sweep treatment is a pure function of its
+/// absolute position. This is what makes kernel results bit-identical across
+/// partition widths (asserted by the thread-determinism tests): the kernels'
+/// edge sweep rounds differently from the FMA tiles (unfused adds vs fused
+/// FMA chains), so a partition-dependent edge assignment would leak into
+/// results.
+///
+/// `rows` must equal `batches * m_per_batch` (the dispatcher contract);
+/// `f(start_row, end_row)` receives disjoint global row ranges whose
+/// boundaries sit on 6-row group edges within a batch or on batch
+/// boundaries. Run width (task count) follows `parallel_threads` with
+/// spawn amortization via `min_rows`, mirroring `for_each_chunk_mut`.
+fn for_each_row_range_aligned(
+    rows: usize,
+    m_per_batch: usize,
+    min_rows: usize,
+    f: impl Fn(usize, usize) + Sync + Send,
+) {
+    if rows == 0 {
+        return;
+    }
+    let groups_per_batch = m_per_batch.div_ceil(6).max(1);
+    let batches = rows / m_per_batch;
+    let total_groups = batches * groups_per_batch;
+    // Global row index of a group boundary (group `total_groups` maps to
+    // `rows`, the one-past-the-end row).
+    let group_row = |group: usize| -> usize {
+        let batch = group / groups_per_batch;
+        let local = group % groups_per_batch;
+        batch * m_per_batch + (local * 6).min(m_per_batch)
+    };
+    let threads = parallel_threads();
+    let min_groups = min_rows.div_ceil(6).max(1);
+    let tasks = if threads <= 1 {
+        1
+    } else {
+        (total_groups / min_groups).min(threads).max(1)
+    };
+    if tasks <= 1 || total_groups <= 1 {
+        f(0, rows);
+        return;
+    }
+    let per_task = total_groups.div_ceil(tasks);
+    let f_ref = &f;
+    std::thread::scope(|scope| {
+        for task in 0..tasks {
+            let start_group = task * per_task;
+            if start_group >= total_groups {
+                break;
+            }
+            let end_group = ((task + 1) * per_task).min(total_groups);
+            let (start, end) = (group_row(start_group), group_row(end_group));
+            scope.spawn(move || f_ref(start, end));
+        }
+    });
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1463,40 +1489,42 @@ pub(super) fn batched_nn(
     }
     let min_rows = min_rows_for(k * n);
     let use_512 = avx512_enabled();
-    for_each_chunk_mut(out, min_rows * n, |start, chunk| {
-        let first_row = start / n;
-        let end = first_row + chunk.len() / n;
-        let mut r = first_row;
-        while r < end {
-            let o = r / m;
-            let seg_end = ((o + 1) * m).min(end);
-            let i0 = r - o * m;
-            // Safety: `fma_enabled()` probed `avx2` and `fma`; when
-            // `use_512`, `avx512_enabled()` additionally probed `avx512f`.
-            unsafe {
+    let out_ptr = SendPtr(out.as_mut_ptr());
+    for_each_row_range_aligned(rows, m, min_rows, |r, end| {
+        // Safety: the tile-aligned partition assigns each task disjoint
+        // output rows `[r, end)`; `fma_enabled()` probed `avx2` and `fma`
+        // (and `avx512_enabled()` additionally probed `avx512f`).
+        unsafe {
+            let mut row = r;
+            while row < end {
+                let o = row / m;
+                let seg_end = ((o + 1) * m).min(end);
+                let i0 = row - o * m;
+                let c =
+                    std::slice::from_raw_parts_mut(out_ptr.get().add(row * n), (seg_end - row) * n);
                 if use_512 {
                     avx512::nn_rows(
-                        chunk,
-                        r - first_row,
+                        c,
+                        0,
                         &a[(o * m + i0) * k..],
                         &b[o * k * n..],
-                        seg_end - r,
+                        seg_end - row,
                         k,
                         n,
                     );
                 } else {
                     fma::nn_rows(
-                        chunk,
-                        r - first_row,
+                        c,
+                        0,
                         &a[(o * m + i0) * k..],
                         &b[o * k * n..],
-                        seg_end - r,
+                        seg_end - row,
                         k,
                         n,
                     );
                 }
+                row = seg_end;
             }
-            r = seg_end;
         }
     });
     true
@@ -1525,40 +1553,42 @@ pub(super) fn batched_nn_bf16(
     }
     let min_rows = min_rows_for(k * n);
     let use_512 = avx512_enabled();
-    for_each_chunk_mut(out, min_rows * n, |start, chunk| {
-        let first_row = start / n;
-        let end = first_row + chunk.len() / n;
-        let mut r = first_row;
-        while r < end {
-            let o = r / m;
-            let seg_end = ((o + 1) * m).min(end);
-            let i0 = r - o * m;
-            // Safety: `fma_enabled()` probed `avx2` and `fma`; when
-            // `use_512`, `avx512_enabled()` additionally probed `avx512f`.
-            unsafe {
+    let out_ptr = SendPtr(out.as_mut_ptr());
+    for_each_row_range_aligned(rows, m, min_rows, |r, end| {
+        // Safety: the tile-aligned partition assigns each task disjoint
+        // output rows `[r, end)`; `fma_enabled()` probed `avx2` and `fma`
+        // (and `avx512_enabled()` additionally probed `avx512f`).
+        unsafe {
+            let mut row = r;
+            while row < end {
+                let o = row / m;
+                let seg_end = ((o + 1) * m).min(end);
+                let i0 = row - o * m;
+                let c =
+                    std::slice::from_raw_parts_mut(out_ptr.get().add(row * n), (seg_end - row) * n);
                 if use_512 {
                     avx512::nn_rows_bf16(
-                        chunk,
-                        r - first_row,
+                        c,
+                        0,
                         &a[(o * m + i0) * k..],
                         &b[o * k * n..],
-                        seg_end - r,
+                        seg_end - row,
                         k,
                         n,
                     );
                 } else {
                     fma::nn_rows_bf16(
-                        chunk,
-                        r - first_row,
+                        c,
+                        0,
                         &a[(o * m + i0) * k..],
                         &b[o * k * n..],
-                        seg_end - r,
+                        seg_end - row,
                         k,
                         n,
                     );
                 }
+                row = seg_end;
             }
-            r = seg_end;
         }
     });
     true
@@ -1633,21 +1663,23 @@ pub(super) fn batched_wgrad_bf16(
     }
     let min_rows = min_rows_for(m * n);
     let use_512 = avx512_enabled();
-    for_each_chunk_mut(out, min_rows * n, |start, chunk| {
-        let first_row = start / n;
-        let end = first_row + chunk.len() / n;
-        let mut r = first_row;
-        while r < end {
-            let o = r / k;
-            let seg_end = ((o + 1) * k).min(end);
-            let l0 = r - o * k;
-            // Safety: `fma_enabled()` probed `avx2` and `fma`; when
-            // `use_512`, `avx512_enabled()` additionally probed `avx512f`.
-            unsafe {
+    let out_ptr = SendPtr(out.as_mut_ptr());
+    for_each_row_range_aligned(rows, k, min_rows, |r, end| {
+        // Safety: the tile-aligned partition assigns each task disjoint
+        // output rows `[r, end)`; `fma_enabled()` probed `avx2` and `fma`
+        // (and `avx512_enabled()` additionally probed `avx512f`).
+        unsafe {
+            let mut row = r;
+            while row < end {
+                let o = row / k;
+                let seg_end = ((o + 1) * k).min(end);
+                let l0 = row - o * k;
+                let c =
+                    std::slice::from_raw_parts_mut(out_ptr.get().add(row * n), (seg_end - row) * n);
                 if use_512 {
                     avx512::wgrad_rows_bf16(
-                        chunk,
-                        r - first_row,
+                        c,
+                        0,
                         &a[o * m * k..],
                         &g[o * m * n..],
                         m,
@@ -1658,8 +1690,8 @@ pub(super) fn batched_wgrad_bf16(
                     );
                 } else {
                     fma::wgrad_rows_bf16(
-                        chunk,
-                        r - first_row,
+                        c,
+                        0,
                         &a[o * m * k..],
                         &g[o * m * n..],
                         m,
@@ -1669,8 +1701,8 @@ pub(super) fn batched_wgrad_bf16(
                         seg_end - o * k,
                     );
                 }
+                row = seg_end;
             }
-            r = seg_end;
         }
     });
     true
@@ -1776,40 +1808,42 @@ pub(super) fn batched_nt(
     }
     let min_rows = min_rows_for(k * n);
     let use_512 = avx512_enabled();
-    for_each_chunk_mut(out, min_rows * n, |start, chunk| {
-        let first_row = start / n;
-        let end = first_row + chunk.len() / n;
-        let mut r = first_row;
-        while r < end {
-            let o = r / m;
-            let seg_end = ((o + 1) * m).min(end);
-            let i0 = r - o * m;
-            // Safety: `fma_enabled()` probed `avx2` and `fma`; when
-            // `use_512`, `avx512_enabled()` additionally probed `avx512f`.
-            unsafe {
+    let out_ptr = SendPtr(out.as_mut_ptr());
+    for_each_row_range_aligned(rows, m, min_rows, |r, end| {
+        // Safety: the tile-aligned partition assigns each task disjoint
+        // output rows `[r, end)`; `fma_enabled()` probed `avx2` and `fma`
+        // (and `avx512_enabled()` additionally probed `avx512f`).
+        unsafe {
+            let mut row = r;
+            while row < end {
+                let o = row / m;
+                let seg_end = ((o + 1) * m).min(end);
+                let i0 = row - o * m;
+                let c =
+                    std::slice::from_raw_parts_mut(out_ptr.get().add(row * n), (seg_end - row) * n);
                 if use_512 {
                     avx512::nt_rows(
-                        chunk,
-                        r - first_row,
+                        c,
+                        0,
                         &a[(o * m + i0) * k..],
                         &b[o * n * k..],
-                        seg_end - r,
+                        seg_end - row,
                         n,
                         k,
                     );
                 } else {
                     fma::nt_rows(
-                        chunk,
-                        r - first_row,
+                        c,
+                        0,
                         &a[(o * m + i0) * k..],
                         &b[o * n * k..],
-                        seg_end - r,
+                        seg_end - row,
                         n,
                         k,
                     );
                 }
+                row = seg_end;
             }
-            r = seg_end;
         }
     });
     true
@@ -1849,21 +1883,23 @@ pub(super) fn batched_wgrad(
     }
     let min_rows = min_rows_for(m * n);
     let use_512 = avx512_enabled();
-    for_each_chunk_mut(out, min_rows * n, |start, chunk| {
-        let first_row = start / n;
-        let end = first_row + chunk.len() / n;
-        let mut r = first_row;
-        while r < end {
-            let o = r / k;
-            let seg_end = ((o + 1) * k).min(end);
-            let l0 = r - o * k;
-            // Safety: `fma_enabled()` probed `avx2` and `fma`; when
-            // `use_512`, `avx512_enabled()` additionally probed `avx512f`.
-            unsafe {
+    let out_ptr = SendPtr(out.as_mut_ptr());
+    for_each_row_range_aligned(rows, k, min_rows, |r, end| {
+        // Safety: the tile-aligned partition assigns each task disjoint
+        // output rows `[r, end)`; `fma_enabled()` probed `avx2` and `fma`
+        // (and `avx512_enabled()` additionally probed `avx512f`).
+        unsafe {
+            let mut row = r;
+            while row < end {
+                let o = row / k;
+                let seg_end = ((o + 1) * k).min(end);
+                let l0 = row - o * k;
+                let c =
+                    std::slice::from_raw_parts_mut(out_ptr.get().add(row * n), (seg_end - row) * n);
                 if use_512 {
                     avx512::wgrad_rows(
-                        chunk,
-                        r - first_row,
+                        c,
+                        0,
                         &a[o * m * k..],
                         &g[o * m * n..],
                         m,
@@ -1874,8 +1910,8 @@ pub(super) fn batched_wgrad(
                     );
                 } else {
                     fma::wgrad_rows(
-                        chunk,
-                        r - first_row,
+                        c,
+                        0,
                         &a[o * m * k..],
                         &g[o * m * n..],
                         m,
@@ -1885,8 +1921,8 @@ pub(super) fn batched_wgrad(
                         seg_end - o * k,
                     );
                 }
+                row = seg_end;
             }
-            r = seg_end;
         }
     });
     true

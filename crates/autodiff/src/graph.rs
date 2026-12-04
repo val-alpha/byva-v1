@@ -17,6 +17,7 @@ use byva_tensor::Tensor;
 
 use crate::error::AutodiffError;
 use crate::gemm;
+use crate::parallel_threads;
 
 /// Handle to a node in the tape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1855,13 +1856,6 @@ impl Graph {
     }
 }
 
-/// Threads available for output-partitioned parallelism (1 if unknown).
-fn parallel_threads() -> usize {
-    std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1)
-}
-
 /// Splits `buf` into contiguous chunks and runs `f(start, chunk)` on each,
 /// spawning threads only when the buffer is large enough to amortize the
 /// spawn. Chunks form a fixed partition of the buffer: every element belongs
@@ -3464,5 +3458,91 @@ mod bf16_probs_tests {
                 "gtable[{index}] deviates: f32={a} bf16={b}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod thread_determinism_tests {
+    use super::*;
+    use crate::set_forced_parallel_threads;
+
+    /// Serializing hook: `set_forced_parallel_threads` is process-global, so
+    /// every test that forces a width takes this lock while it runs.
+    static THREAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Regression test for the cross-thread-count fork audit: the tied-CE
+    /// forward/backward must be bit-identical for every parallel partition
+    /// width. `for_each_chunk_mut` partitions outputs differently per width;
+    /// determinism holds because every output element's accumulation stays
+    /// inside its own chunk (register-private accumulators, fixed per-element
+    /// op order), never across chunk boundaries. Sizes are chosen so the
+    /// gtable/ghidden buffers cross several partition boundaries between
+    /// widths (the single-thread width is the whole buffer).
+    #[test]
+    fn ce_forward_backward_bit_identical_across_thread_counts() {
+        let _guard = THREAD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (n, d, vocab) = (192usize, 64usize, 4096usize);
+        let mut state = 0x2026_1204_5EED_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32 - 0.5
+        };
+        let hidden: Vec<f32> = (0..n * d).map(|_| next()).collect();
+        let table: Vec<f32> = (0..vocab * d).map(|_| next() * 0.25).collect();
+        let targets: Vec<u32> = (0..n).map(|i| (i * 7 % vocab) as u32).collect();
+
+        let run = || -> (u32, Vec<f32>, Vec<f32>) {
+            let mut graph = Graph::new();
+            let h = graph
+                .leaf(&[n, d], hidden.clone())
+                .unwrap_or_else(|e| panic!("{e}"));
+            let t = graph
+                .leaf(&[vocab, d], table.clone())
+                .unwrap_or_else(|e| panic!("{e}"));
+            let loss = graph
+                .cross_entropy_tied(h, t, &targets)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let loss_value = graph.value(loss).unwrap_or_else(|e| panic!("{e}")).data()[0];
+            graph.backward(loss).unwrap_or_else(|e| panic!("{e}"));
+            let ghidden = graph
+                .grad(h)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .unwrap_or_else(|| panic!("hidden must have a gradient"))
+                .to_vec();
+            let gtable = graph
+                .grad(t)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .unwrap_or_else(|| panic!("table must have a gradient"))
+                .to_vec();
+            (loss_value.to_bits(), ghidden, gtable)
+        };
+
+        // Reference run at automatic width (hook inactive).
+        let baseline = run();
+        for &threads in &[1usize, 2, 3, 5, 8, 16] {
+            set_forced_parallel_threads(threads);
+            let candidate = run();
+            assert_eq!(
+                candidate.0, baseline.0,
+                "loss differs at forced threads={threads}"
+            );
+            assert_eq!(
+                candidate.1, baseline.1,
+                "ghidden differs at threads={threads}"
+            );
+            assert_eq!(
+                candidate.2, baseline.2,
+                "gtable differs at threads={threads}"
+            );
+        }
+        set_forced_parallel_threads(0);
+        let restored = run();
+        assert_eq!(restored.0, baseline.0, "hook restore must return to auto");
+        assert_eq!(restored.1, baseline.1);
+        assert_eq!(restored.2, baseline.2);
     }
 }

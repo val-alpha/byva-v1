@@ -781,3 +781,37 @@ gradients share one probability definition.
   a non-win; the flag stays in the code default-OFF so the measurement remains
   reproducible. **Path F (fused tied-CE, an architecture change) remains the
   only remaining route toward K6.**
+
+## Cross-thread-count determinism audit: tied-CE GEMM dispatchers FIXED (2026-12-04)
+
+Backlog audit "determinisme lintas thread-count" found a real defect and
+fixed it. The register-tile kernels (`nn_rows`, `nt_rows`, `wgrad_rows`, both
+tiers) compute each output row either through FMA vector tiles or through the
+scalar edge sweep (unfused adds - a different rounding than fused FMA chains),
+and the edge assignment was CHUNK-RELATIVE: `for_each_chunk_mut` partitioned
+outputs by `available_parallelism()`, so the same absolute row could be
+vector-tile in one partition and edge-scalar in another. Measured on the
+tied-CE shape (n=192, d=64, vocab=4096): gtable differed at up to 26,965 of
+262,144 elements across thread counts (max abs ~2.3e-10), ghidden at up to
+1,100 of 12,288 (max abs ~1.2e-9) - tiny, but a determinism violation
+(D-0008: results must not depend on machine partitioning).
+
+**Fix**: the five batched dispatchers (`batched_nn`, `batched_nn_bf16`,
+`batched_nt` legacy path, `batched_wgrad`, `batched_wgrad_bf16`) now partition
+rows through `for_each_row_range_aligned`, which aligns every task boundary to
+the kernels' batch-local 6-row tile grid (batch tails stay in the final group
+of their batch). Every row's vector/edge treatment is now a pure function of
+its absolute position; the partition only decides which rows a task visits.
+
+**Verification**:
+- Unit tests (new): tied-CE forward/backward bit-identical across forced
+  widths {1, 2, 3, 5, 8, 16}; AdamW step bit-identical across the same widths.
+- End-to-end: 40-step d256 training run at `BYVA_TRAIN_THREADS=1` vs `=4`
+  produces BYTE-IDENTICAL checkpoints (sha256
+  `3199fadc...67ebb9b` both) - the new `BYVA_TRAIN_THREADS` env override
+  (default: automatic detection) makes the partition width reproducible.
+- Gate: fmt/clippy -D warnings clean, 262 Rust tests pass, cargo doc clean.
+- Honest note: trainer results at threads > 1 can differ in the last bits
+  from pre-fix builds (the pre-fix partition-dependent rounding is gone);
+  all recorded parity gates (5e-3) are unaffected, and recorded runs were
+  always self-consistent on their own machine.

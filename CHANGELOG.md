@@ -14,6 +14,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `training/bench_bf16_ab.py` — an interleaved A/B harness (f32 vs bf16,
   paired numeric checkpoint comparison) implementing the
   `docs/BF16_PROBS_PROPOSAL.md` protocol.
+- `BYVA_TRAIN_THREADS=N` override for the trainer's parallel partition width
+  (default: automatic detection), enabling reproducible runs and
+  thread-count A/B benchmarks.
+
+### Fixed
+
+- Cross-thread-count determinism in the tied-CE GEMM dispatchers: the same
+  output row could take the FMA vector path under one thread partition and
+  the scalar edge sweep under another (chunk-relative edge assignment), so
+  gradients differed in the last bits across thread counts (measured up to
+  ~1.2e-9 on ghidden, ~2.3e-10 on gtable). Dispatcher partitioning is now
+  aligned to the kernels' batch-local 6-row tile grid; results are
+  bit-identical across partition widths (unit-tested) and end-to-end runs at
+  different `BYVA_TRAIN_THREADS` produce byte-identical checkpoints.
 
 ### Performance (recorded non-win)
 
