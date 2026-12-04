@@ -729,3 +729,47 @@ so the candidate is closed with data.
   tied-CE ops remain bandwidth-bound; the next structural lever is
   fusing the CE-backward scale/shift into `nn`, reducing the cached
   `probs` traffic, or moving the exp sweep off the critical path.
+
+## Trainer probe: CE structural levers closed with data - direct wgrad + widened nn, both decisive non-wins (D-0022 Rev 2, eleventh slice)
+
+- Date: 2026-12-04. Toolchain: rustc 1.100.0 release; same sandbox
+  (Xeon 6985P-C, 5 cores, AVX-512 tier active). Docs-only slice:
+  both experiments were reverted; no kernel code changed.
+- Question left open by the ninth slice: can the tall-m `gtable`
+  path (transpose 128 MB + `nn`) be beaten by skipping the
+  transpose or restructuring the register tile? Two candidates were
+  measured at the tied-CE shape (m=1024 rows, k=32768 vocab, n=256
+  d; `a` = probs 128 MB, `g` = h_scaled 1 MB, out = gtable 32 MB;
+  medians of 15 interleaved samples per variant).
+- E6 (direct `wgrad_rows` on strided `a`, skipping the transpose):
+  AVX-512 6x32 tile 2112 ms, 6x64 tile 1874 ms (IB 128), 6x64 with
+  IB 256 1829 ms, 6x32 IB 256 2095 ms - all ~**18-20x WORSE** than
+  the tall-m baseline 106.6 ms. The `a[i*k + j]` access (128 KB row
+  stride, 6 scalar broadcasts feeding each tile step) defeats both
+  the prefetcher and the TLB; every cache line serves ~2.7 tile
+  positions. This hardens the ninth slice's E3 verdict (packed
+  panels were merely a wash; raw strided reads are far worse).
+  Correctness held (max diff vs baseline 2.4e-6), so the loss is
+  purely memory behavior.
+- E7 (widened `nn` 6x64 tile on the tall-m path, where `b` = the
+  1 MB `h_scaled` fits L2 - unlike E5's tenth-slice failure where
+  `b` was the 32 MB table): 6x64/KB512 1709 ms, 6x64/KB256 1759 ms
+  vs baseline `batched_nn` (6x32/KB512) **36.9-48.9 ms** - ~35-46x
+  worse, with correct math (max diff 2.1e-6). Widening the `nn`
+  register tile past 6x32 collapses regardless of `b` residency;
+  the 6x32 form (12 zmm accumulators, unrolled dual-vector stores)
+  is the sweet spot of this codegen.
+- The positive measurement that closes the question: the existing
+  `batched_nn` at the gtable shape sustains **350-465 GFLOP/s**,
+  at/above the isolated AVX-512 FMA ceiling probe from the tenth
+  slice (363 GFLOP/s). The kernel is compute-bound at its roofline;
+  the 8x re-read of the 128 MB transposed probs is being absorbed
+  by cache and is not the binding constraint at this shape.
+- Status (honest record): the tied-CE GEMM register-tile campaign
+  is **closed with data**. Slices 2-10 delivered 1.184 -> 0.803
+  s/step (-32%) trainer-level; the remaining gap to PyTorch (K6
+  ~0.34x) cannot be closed by GEMM tile restructuring. Remaining
+  levers are structural outside GEMM: shrink/reuse the 128 MB
+  cached `probs` (e.g. lower-precision storage - changes bits,
+  needs a parity decision), move the `exp` sweep off the critical
+  path, or a GPU path (D-0005). Temp benches deleted; tree clean.
