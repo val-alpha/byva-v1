@@ -1,0 +1,145 @@
+# Proposal: Transformer Block Audit — corrected step decomposition and
+# preregistered optimization paths (TB1–TB5)
+
+Status: **AUDIT EXECUTED (2026-12-04) — proposals open, nothing adopted.**
+This document records a measurement-only audit of the ne2410 trainer's
+transformer block versus PyTorch 2.15.0+cpu (MKL) on the TINY protocol
+shapes (rows=1024, d=256, 4 layers, 8 heads, head_dim=32, ffn=1024,
+seq=128, batch=8, vocab=32768). Decisions referenced: D-0008 (honest
+negative results, no silent gate relaxation), D-0022 Rev 2 (trainer
+acceleration campaign). Related: `docs/PATH_F_FUSED_CE_PROPOSAL.md`,
+`docs/BF16_PROBS_PROPOSAL.md`, `docs/PERFORMANCE.md` (faer A/B WIN record).
+
+## Methodology
+
+Three independent measurement layers, no repo code modified:
+
+1. **Slope method (Rust, production path).** `byva_trainer::model::forward`
+   (the exact production graph build) timed for L=1,2,4 layers; timed
+   region = the `forward()` / `backward()` calls only (graph + leaf
+   allocation outside). Least-squares slope over L = per-block cost;
+   intercept = embedding + tied-CE + loss. Fresh graph per rep, median
+   of 15–25 reps, 3 warmup reps discarded.
+2. **Component micro-bench (both sides, same discipline).** Each op family
+   timed standalone through the public `Graph` API (Rust) / equivalent
+   `nn` modules (torch): forward = op call only, backward = `backward()`
+   / `.backward()` only, leaf allocation outside the timed region, median
+   of 25 reps. Torch threads pinned to 4 (cgroup quota); deterministic
+   inputs; identical shapes and algorithmic composition (no-bias Linear,
+   exact-erf GELU, explicit q@k^T + causal mask + softmax + @v).
+3. **End-to-end anchor.** `byva-cli train`, TINY protocol, 20 steps,
+   backend legacy: **p50 ≈ 751 ms/step** (2026-12-04, clean throttle
+   window, delta 3 ms). Consistency check: 751 − ~140 (measured faer
+   saving on the three tied-CE GEMMs) ≈ 611 ≈ 616.8 ms/step measured by
+   the faer A/B (`training/bench_gemm_backend_ab.py`) — the decomposition
+   below is arithmetically consistent with the adopted faer record.
+
+Caveat recorded up front: this sandbox has a 4-CPU cgroup quota with
+background throttling; cross-run variance on absolute numbers is
+±10–30%. Conclusions below rest on quantities that were stable across
+repeated runs (backward slope, component ratios, e2e anchors), not on
+single noisy runs.
+
+## Result 1 — corrected decomposition (overturns the earlier "+400–450 ms
+transformer block" estimate)
+
+The prior decomposition (step ≈ 806 ms; tied-CE GEMMs ≈ 246 ms; AdamW
+7.6 ms; residual ≈ 550 ms labelled "transformer block") mislabeled the
+residual: it actually contains the tied-CE **non-GEMM** work (per-row
+softmax/loss glue), the embedding gather, data loading, and graph/tape
+overhead. The slope method separates these cleanly:
+
+| Bucket (TINY, per step, legacy backend)          | Rust (median of runs) | PyTorch 2.15+cpu equivalent |
+|---|---|---|
+| Embedding + tied-CE + loss (fwd + bwd, intercept)| **~340–360 ms**       | ~120–150 ms (estimate from ce_fwd 35.4 ms + MKL micro 107 ms + scatter) |
+| 4× transformer block (fwd + bwd, slope)          | **~70–100 ms**        | **56.5 ms** (measured 4-block stack: 24.6 fwd + 31.8 bwd) |
+| AdamW                                            | 7.6 ms                | ~33 ms (we win ~4x) |
+| Loader / bookkeeping / misc (by subtraction)     | ~80 ms                | n/a |
+| **Total (anchor)**                               | **~751 ms**           | ~319 ms (recorded) |
+
+Honest correction (D-0008): **the transformer block is NOT the largest
+deficit.** On the legacy backend the largest single bucket is the
+embedding + tied-CE intercept (~350 ms), and after the adopted faer
+opt-in the block gap shrinks to roughly 15–45 ms/step while the CE
+intercept retains ~200–220 ms. The earlier "~550 ms block" figure was a
+subtraction artifact, recorded here as corrected.
+
+## Result 2 — component-level comparison (standalone, same methodology both sides)
+
+Rust numbers are medians over two runs; torch from one clean run.
+
+| Component (rows=1024)              | Rust fwd | torch fwd | Rust bwd | torch bwd |
+|---|---:|---:|---:|---:|
+| dense qkv (1024x768x256)           | 3.4–4.8  | 1.4–1.5   | 4.9–5.6  | 1.7–2.7   |
+| dense out (1024x256x256)           | 1.2–1.3  | 0.20      | 2.2–2.4  | 0.55–0.58 |
+| ffn in (1024x1024x256)             | 4.2–4.8  | 1.7       | 5.4–6.3  | 1.9–3.5   |
+| **ffn out (1024x256x1024)**        | 3.5–5.2  | 0.84      | **14.4–16.2** | **1.8–2.0** |
+| attn core manual (64x128x32)       | 3.7–4.3  | 1.9–2.0   | 5.2–6.4  | 3.5–4.0   |
+| attn SDPA fused (torch only)       | —        | 0.55–0.90 | —        | 1.5–2.1   |
+| layer_norm (1024x256)              | 0.66–0.69| 0.034     | 1.05–1.07| 0.083     |
+| gelu exact (1024x1024)             | 2.3–4.9  | 0.87–0.98 | 1.1–1.5  | 1.2–1.5   |
+| embed gather (32768x256, 1024 ids) | 2.9–11.2 | 0.02–0.04 | 1.6–2.6  | 3.0       |
+| residual add (1024x256)            | 0.43–0.48| 0.018     | 0.12     | 0.034     |
+
+Reading notes (recorded to prevent over-claiming):
+
+- Standalone per-op numbers on BOTH sides carry per-call overhead and
+  cache-warm effects, so sums exceed the measured composed stack on both
+  sides (Rust components ≈ 60 ms/block vs slope ~20–25; torch ≈ 21 vs
+  14.1). The table is valid for **relative** comparison; the slope method
+  is authoritative for **absolute** share.
+- **The ffn_out backward anomaly is the one robust outlier**: 14.4–16.2 ms
+  vs 5.4–6.3 ms for its symmetric twin `ffn in` backward (same FLOPs,
+  same standalone methodology), and ~8x torch. Confirmed in two
+  independent runs. Root-cause hypothesis from source inspection:
+  `batched_wgrad` (crates/autodiff/src/gemm.rs) takes the m>=128
+  materialize-transpose-then-nn fast path (the same shape family as the
+  tied-CE gtable deficit MKL avoids with a CBLAS transpose flag); the
+  dgrad twin (n=1024 nn with a 4 MB output) is the other suspect.
+  Decomposition is preregistered as step 1 of TB1 below — not assumed.
+- Torch's fused SDPA roughly halves attention-core cost versus the
+  explicit composition (0.9/2.1 vs 1.9/3.5) — an algorithmic option, not
+  just kernel speed.
+- LayerNorm is ~12–20x slower than torch per call but small in absolute
+  step share (~8–14 ms/step over 8 calls).
+
+## Preregistered paths (decision rules fixed BEFORE any experiment)
+
+Adopted convention (faer record): separate branch, interleaved A/B on the
+full trainer, parity gates loss 5e-3 / weight 1e-3 over 11,571,712 params,
+**WIN = >=10% full-step p50 improvement AND parity PASS**; non-win closes
+the path honestly and the flag ships default-OFF or not at all.
+
+- **TB1 — ffn_out backward fix.** Step 1: decompose dgrad vs wgrad with a
+  standalone bench (two isolated GEMM shapes). Step 2: fix the dominant
+  half — candidates: extend the already-tested faer wgrad/dgrad dispatch
+  (zero-copy strided lhs via `from_column_major_slice_with_stride`) to
+  the dense-shape call sites, or a strided no-materialize wgrad kernel.
+  Expected headroom: ~30–40 ms/step (~5–6%) — **likely below the 10%
+  gate alone**; preregistered as a candidate to combine with TB2/TB3.
+- **TB2 — faer for block dense GEMMs** (extend dispatch beyond the three
+  tied-CE call sites to qkv/out/ffn shapes). Expected headroom ~20–30
+  ms/step; same combination caveat.
+- **TB3 — tied-CE non-GEMM path.** Largest bucket after faer (~200–220
+  ms intercept). Step 1: decomposition bench (per-row softmax loop,
+  h_scaled construction, target scatter, embedding gather). Then propose
+  specific kernels with the same A/B gate. Highest expected value.
+- **TB4 — loader/bookkeeping bucket (~80 ms).** Identification first
+  (per-step shard decode? tape allocation? checkpoint bookkeeping?);
+  no kernel work before the bucket is attributed.
+- **TB5 — LayerNorm kernel.** Small absolute win; only worth it after
+  TB1–TB3 land or as a rider on another branch.
+
+Combined honest expectation: even if TB1+TB2 reach torch parity on the
+block (~25 ms) and TB3 halves the CE intercept, the full step moves
+~751 → ~560–600 ms (legacy basis) — meaningful, but **K6 (>=2x vs
+PyTorch) remains FAIL** until the CE bucket is closed; that is the
+correct next front, not the block alone.
+
+## Artifacts (sandbox /tmp, values recorded above survive)
+
+- `/tmp/block_audit/` — bench crate (`src/main.rs`), results
+  (`result_stage0a.txt`, `result_stage0a_run2.txt`, `result_run3.txt`,
+  `result_run4.txt`, `result_components_run2.txt`),
+  `profile_torch_block.py`, `profile_torch_out.txt`, `anchor.ckpt`,
+  shards.
