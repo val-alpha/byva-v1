@@ -729,3 +729,19 @@ so the candidate is closed with data.
   tied-CE ops remain bandwidth-bound; the next structural lever is
   fusing the CE-backward scale/shift into `nn`, reducing the cached
   `probs` traffic, or moving the exp sweep off the critical path.
+
+## v0.1.0 release verification (2026-12-04)
+
+- Benchmarks re-run at the release commit (`b9f092e` + release-notes commit)
+  with reduced criterion time (warm-up 1 s, measurement 3 s, 20 samples), on
+  the reference sandbox. Values are consistent with the recorded slice
+  numbers within machine noise (15-30%):
+- `runtime_decode`: fp32 greedy **180.5 tok/s** median (recorded 175),
+  int8 greedy **770 tok/s** (recorded 779).
+- `tokenizer`: encode 576 B / 32k merges 62.7 us, decode 6.2 us, production
+  artifact load 1.87 ms (recorded 1.86 ms).
+- `byva-format` parser: ~54 Melem/s small inputs, ~41 Melem/s large inputs.
+- Pending claims, honestly deferred: fresh-corpus eval and the next recorded
+  pretraining run (#6, 16k steps) are postponed with the user's Colab
+  budget; no quality claims are extended beyond the recorded parity and
+  held-out results.
