@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `BYVA_TRAIN_FUSED_CE=1` experiment flag (default OFF): routes the tied-CE
+  f32 backward through the column-partitioned, cache-resident fused kernel
+  (`fused_ce_backward`, bit-identical across thread counts per the binding
+  determinism rule), plus `training/bench_fused_ce_ab.py` — an interleaved
+  A/B harness (legacy vs fused, paired numeric checkpoint comparison with
+  the parity gates) implementing the `docs/PATH_F_FUSED_CE_PROPOSAL.md`
+  protocol. Measured NON-WIN (p50 ratio 1.042, parity weight gate marginal
+  miss 1.054e-3 vs 1e-3): Path F1 closed, flag stays default-OFF.
 - `docs/PATH_F_FUSED_CE_PROPOSAL.md` — design + experiment plan for the fused
   tied-CE backward (column-partitioned, cache-resident; variants F1/F2/F3,
   binding determinism requirements, and a decision rule agreed before

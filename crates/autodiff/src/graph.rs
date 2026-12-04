@@ -236,6 +236,26 @@ fn bf16_probs_enabled() -> bool {
     BF16_PROBS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Fused tied-CE backward experiment gate (D-0022 Path F1 A/B,
+/// `docs/PATH_F_FUSED_CE_PROPOSAL.md`): `BYVA_TRAIN_FUSED_CE=1` routes the
+/// blocked f32 backward through the column-partitioned cache-resident
+/// kernels in [`crate::gemm`] (one streaming pass over the probability
+/// cache, no full `[vocab, n]` transpose materialization). Default OFF,
+/// which keeps the f32 path bit-identical. The flag is a plain atomic so
+/// unit tests can toggle it without process-env races (same pattern as
+/// [`BF16_PROBS`]).
+static FUSED_CE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FUSED_CE_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn fused_ce_enabled() -> bool {
+    FUSED_CE_INIT.get_or_init(|| {
+        if std::env::var("BYVA_TRAIN_FUSED_CE").ok().as_deref() == Some("1") {
+            FUSED_CE.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    FUSED_CE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Round one f32 to the nearest f32 value that is exactly representable in
 /// bf16 (round-to-nearest-even on the dropped 16 bits). NaN/Inf propagate
 /// through the bit truncation unchanged in practice (probs are finite, but
@@ -613,6 +633,77 @@ fn ce_backward_blocked(
                 }
             }
         });
+    }
+    (ghidden, gtable)
+}
+
+/// Path F1 fused backward (flag `BYVA_TRAIN_FUSED_CE=1`, see
+/// `docs/PATH_F_FUSED_CE_PROPOSAL.md`): one streaming pass over the f32
+/// probability cache produces both gradients without materializing the full
+/// `[vocab, n]` transpose. Rounding differs from [`ce_backward_blocked`]
+/// only in the accumulation order of the two gradient GEMMs (fixed-width
+/// column-block partials, added in ascending block order); parity against
+/// the reference is governed by the harness gates (loss 5e-3 / weights
+/// 1e-3). The per-row scale/shift and target scatter reuse the exact
+/// arithmetic of the FMA tier above. Falls back to the legacy blocked path
+/// when the FMA tier is off so `BYVA_TRAIN_SIMD=0` stays reachable.
+#[allow(clippy::too_many_arguments)]
+fn ce_backward_fused_columns(
+    hidden_data: &[f32],
+    table_data: &[f32],
+    targets: &[u32],
+    stats: &[CeRowStat],
+    row_scale: &[f64],
+    probs: &[f32],
+    dims: CeDims,
+) -> (Vec<f32>, Vec<f32>) {
+    let (n, d, vocab) = (dims.n, dims.d, dims.vocab);
+    let mut h_scaled = vec![0.0f32; n * d];
+    for (i, row) in h_scaled.chunks_mut(d).enumerate() {
+        let coef = (row_scale[i] / stats[i].sum) as f32;
+        for (l, slot) in row.iter_mut().enumerate() {
+            *slot = coef * hidden_data[i * d + l];
+        }
+    }
+    let mut gtable = vec![0.0f32; vocab * d];
+    let mut ghidden = vec![0.0f32; n * d];
+    if !gemm::fused_ce_backward(
+        &mut gtable,
+        &mut ghidden,
+        probs,
+        table_data,
+        &h_scaled,
+        n,
+        vocab,
+        d,
+    ) {
+        return ce_backward_blocked(
+            hidden_data,
+            table_data,
+            targets,
+            stats,
+            row_scale,
+            probs,
+            dims,
+        );
+    }
+    // Same per-row scale/shift + target correction as the FMA tier of
+    // [`ce_backward_blocked`]: the fused kernel writes the raw
+    // `probs x table` product into `ghidden`.
+    for (i, row) in ghidden.chunks_mut(d).enumerate() {
+        let scale = row_scale[i];
+        let inverse = (1.0 / stats[i].sum) as f32;
+        let target = targets[i] as usize;
+        for (l, slot) in row.iter_mut().enumerate() {
+            let w = *slot * inverse;
+            *slot = (scale * f64::from(w - table_data[target * d + l])) as f32;
+        }
+    }
+    for i in 0..n {
+        let target = targets[i] as usize;
+        let g_row = &mut gtable[target * d..(target + 1) * d];
+        let hidden_row = &hidden_data[i * d..(i + 1) * d];
+        axpy_row(g_row, -(row_scale[i] as f32), hidden_row);
     }
     (ghidden, gtable)
 }
@@ -1673,7 +1764,11 @@ impl Graph {
         };
         Ok(match probs {
             CachedProbs::F32(data) => {
-                ce_backward_blocked(hidden, table, targets, stats, row_scale, data, dims)
+                if fused_ce_enabled() {
+                    ce_backward_fused_columns(hidden, table, targets, stats, row_scale, data, dims)
+                } else {
+                    ce_backward_blocked(hidden, table, targets, stats, row_scale, data, dims)
+                }
             }
             CachedProbs::Bf16(data) => {
                 ce_backward_blocked_bf16(hidden, table, targets, stats, row_scale, data, dims)
@@ -3467,8 +3562,10 @@ mod thread_determinism_tests {
     use crate::set_forced_parallel_threads;
 
     /// Serializing hook: `set_forced_parallel_threads` is process-global, so
-    /// every test that forces a width takes this lock while it runs.
-    static THREAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// every test that forces a width takes this lock while it runs. Shared
+    /// with `fused_ce_tests` below, which also toggles the process-global
+    /// `FUSED_CE` flag while running.
+    pub(super) static THREAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Regression test for the cross-thread-count fork audit: the tied-CE
     /// forward/backward must be bit-identical for every parallel partition
@@ -3544,5 +3641,183 @@ mod thread_determinism_tests {
         assert_eq!(restored.0, baseline.0, "hook restore must return to auto");
         assert_eq!(restored.1, baseline.1);
         assert_eq!(restored.2, baseline.2);
+    }
+
+    /// Path F1 (flag `BYVA_TRAIN_FUSED_CE=1`): with the flag on, the whole
+    /// tied-CE forward/backward must stay bit-identical for every parallel
+    /// partition width. The fused kernel's block grid is a pure function of
+    /// `vocab` and the ghidden reduction walks blocks in ascending order, so
+    /// the thread partition only decides which blocks a task visits.
+    #[test]
+    fn ce_fused_flag_bit_identical_across_thread_counts() {
+        let _guard = THREAD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        FUSED_CE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (n, d, vocab) = (192usize, 64usize, 4096usize);
+        let mut state = 0x2026_1204_5EED_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32 - 0.5
+        };
+        let hidden: Vec<f32> = (0..n * d).map(|_| next()).collect();
+        let table: Vec<f32> = (0..vocab * d).map(|_| next() * 0.25).collect();
+        let targets: Vec<u32> = (0..n).map(|i| (i * 7 % vocab) as u32).collect();
+
+        let run = || -> (u32, Vec<f32>, Vec<f32>) {
+            let mut graph = Graph::new();
+            let h = graph
+                .leaf(&[n, d], hidden.clone())
+                .unwrap_or_else(|e| panic!("{e}"));
+            let t = graph
+                .leaf(&[vocab, d], table.clone())
+                .unwrap_or_else(|e| panic!("{e}"));
+            let loss = graph
+                .cross_entropy_tied(h, t, &targets)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let loss_value = graph.value(loss).unwrap_or_else(|e| panic!("{e}")).data()[0];
+            graph.backward(loss).unwrap_or_else(|e| panic!("{e}"));
+            let ghidden = graph
+                .grad(h)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .unwrap_or_else(|| panic!("hidden must have a gradient"))
+                .to_vec();
+            let gtable = graph
+                .grad(t)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .unwrap_or_else(|| panic!("table must have a gradient"))
+                .to_vec();
+            (loss_value.to_bits(), ghidden, gtable)
+        };
+
+        let baseline = run();
+        for &threads in &[1usize, 2, 3, 5, 8, 16] {
+            set_forced_parallel_threads(threads);
+            let candidate = run();
+            assert_eq!(
+                candidate.0, baseline.0,
+                "fused loss differs at forced threads={threads}"
+            );
+            assert_eq!(
+                candidate.1, baseline.1,
+                "fused ghidden differs at threads={threads}"
+            );
+            assert_eq!(
+                candidate.2, baseline.2,
+                "fused gtable differs at threads={threads}"
+            );
+        }
+        set_forced_parallel_threads(0);
+        let restored = run();
+        assert_eq!(restored.0, baseline.0, "hook restore must return to auto");
+        assert_eq!(restored.1, baseline.1);
+        assert_eq!(restored.2, baseline.2);
+        // Restore the default (flag off) for the rest of the process.
+        FUSED_CE.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod fused_ce_tests {
+    use super::*;
+
+    /// Path F1 A/B on one cross-entropy node: the fused arm (flag on) must
+    /// be deterministic within the arm and stay close to the legacy blocked
+    /// arm. The exact deviation is RECORDED (printed), not asserted tightly
+    ///     - the bound only catches gross breakage; parity against the trainer
+    ///     reference is governed by the harness gates (loss 5e-3 / weights
+    ///     1e-3, see docs/PATH_F_FUSED_CE_PROPOSAL.md).
+    #[test]
+    fn ce_fused_arm_deterministic_and_close_to_legacy() {
+        // Same process-global lock: this test toggles `FUSED_CE` (and the
+        // thread-determinism tests force partition widths) - both are
+        // process-global state.
+        let _guard = super::thread_determinism_tests::THREAD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (n, d, vocab) = (192usize, 64usize, 4096usize);
+        let mut state = 0x2026_1204_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32 - 0.5
+        };
+        let hidden: Vec<f32> = (0..n * d).map(|_| next()).collect();
+        let table: Vec<f32> = (0..vocab * d).map(|_| next() * 0.25).collect();
+        let targets: Vec<u32> = (0..n).map(|i| (i * 7 % vocab) as u32).collect();
+
+        let run = |fused: bool| -> (f32, Vec<f32>, Vec<f32>) {
+            FUSED_CE.store(fused, std::sync::atomic::Ordering::Relaxed);
+            let mut graph = Graph::new();
+            let h = graph
+                .leaf(&[n, d], hidden.clone())
+                .unwrap_or_else(|e| panic!("{e}"));
+            let t = graph
+                .leaf(&[vocab, d], table.clone())
+                .unwrap_or_else(|e| panic!("{e}"));
+            let loss = graph
+                .cross_entropy_tied(h, t, &targets)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let loss_value = graph.value(loss).unwrap_or_else(|e| panic!("{e}")).data()[0];
+            graph.backward(loss).unwrap_or_else(|e| panic!("{e}"));
+            let ghidden = graph
+                .grad(h)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .unwrap_or_else(|| panic!("hidden must have a gradient"))
+                .to_vec();
+            let gtable = graph
+                .grad(t)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .unwrap_or_else(|| panic!("table must have a gradient"))
+                .to_vec();
+            (loss_value, ghidden, gtable)
+        };
+
+        // Legacy arm twice: bit-identical (flag off must stay untouched).
+        let (loss_a1, gh_a1, gt_a1) = run(false);
+        let (loss_a2, gh_a2, gt_a2) = run(false);
+        assert_eq!(loss_a1.to_bits(), loss_a2.to_bits());
+        assert_eq!(gh_a1, gh_a2);
+        assert_eq!(gt_a1, gt_a2);
+
+        // Fused arm twice: bit-identical within the arm (deterministic).
+        let (loss_b1, gh_b1, gt_b1) = run(true);
+        let (loss_b2, gh_b2, gt_b2) = run(true);
+        assert_eq!(loss_b1.to_bits(), loss_b2.to_bits());
+        assert_eq!(gh_b1, gh_b2);
+        assert_eq!(gt_b1, gt_b2);
+
+        // Restore the default (flag off) for the rest of the process.
+        FUSED_CE.store(false, std::sync::atomic::Ordering::Relaxed);
+
+        // Forward must be untouched by a backward-only path change.
+        assert_eq!(loss_a1.to_bits(), loss_b1.to_bits());
+
+        // Arm B deviation from arm A: finite and small (f32 accumulation
+        // order only). Record the maxima for the A/B record.
+        let mut max_gh = 0.0f32;
+        for (index, (a, b)) in gh_b1.iter().zip(&gh_a1).enumerate() {
+            assert!(b.is_finite());
+            let diff = (a - b).abs();
+            max_gh = max_gh.max(diff);
+            assert!(
+                diff <= 1e-4 + 1e-2 * a.abs(),
+                "ghidden[{index}] deviates: legacy={a} fused={b}"
+            );
+        }
+        let mut max_gt = 0.0f32;
+        for (index, (a, b)) in gt_b1.iter().zip(&gt_a1).enumerate() {
+            assert!(b.is_finite());
+            let diff = (a - b).abs();
+            max_gt = max_gt.max(diff);
+            assert!(
+                diff <= 1e-4 + 1e-2 * a.abs(),
+                "gtable[{index}] deviates: legacy={a} fused={b}"
+            );
+        }
+        eprintln!("fused A/B: max|dghidden|={max_gh:.3e} max|dgtable|={max_gt:.3e}");
     }
 }

@@ -782,6 +782,40 @@ gradients share one probability definition.
   reproducible. **Path F (fused tied-CE, an architecture change) remains the
   only remaining route toward K6.**
 
+## Trainer probe: fused tied-CE backward A/B (D-0022 Path F1) — NON-WIN, F1 closed (2026-12-04)
+
+Path F1 (column-partitioned, cache-resident fused backward,
+`BYVA_TRAIN_FUSED_CE=1`, default OFF) was implemented and measured per the
+decision rule agreed before the experiment in
+`docs/PATH_F_FUSED_CE_PROPOSAL.md`. Harness: `training/bench_fused_ce_ab.py`
+— 5 interleaved A/B pairs x 40 steps, TINY-parity model flags, paired
+full-precision checkpoint diff (11,571,712 params).
+
+| Arm | p50 ms/step | p95 ms/step | final loss (x5) |
+|---|---|---|---|
+| A legacy blocked | 765.5 | 876.8 | 3.6067 (identical x5) |
+| B fused columns | 798.0 | 932.4 | 3.6060 (identical x5) |
+
+- p50 ratio fused/legacy **1.042** (+32.5 ms/step); per-pair mixed
+  (legacy faster 4/5 pairs) — inside the +-15-30% noise band: **no
+  measurable win**.
+- Paired parity: worst max-abs loss diff **7.040e-04** (gate 5e-3, PASS);
+  worst max-abs weight diff **1.054e-03** vs gate 1e-3 — **marginal FAIL**
+  (f32 accumulation-order divergence, recorded per protocol, never silently
+  accepted). Both arms internally deterministic (bit-identical across
+  reruns and across thread counts {1,2,3,5,8,16} per the binding rule from
+  the determinism audit above).
+- **Decision (rule branch 3; branch 2 also fails on speed)**: Path F1 is
+  closed as a non-win; the kernel ships default-OFF so the measurement
+  remains reproducible. The motivating PyTorch-architecture research (MKL
+  handles transposed GEMM operands via CBLAS flags without materializing a
+  transpose; verified by runtime profiling, `libtorch_cpu.so` symbol
+  inspection, and the ATen source) stands, but the blocked transpose+nn
+  flow is not beaten by small-block fusion at the protocol shape. With P
+  and F1 both measured non-wins, no tied-CE data-flow lever with evidence
+  of >=10% remains on this hardware; trainer acceleration work should
+  re-rank against the whole backlog before touching this pair again.
+
 ## Cross-thread-count determinism audit: tied-CE GEMM dispatchers FIXED (2026-12-04)
 
 Backlog audit "determinisme lintas thread-count" found a real defect and

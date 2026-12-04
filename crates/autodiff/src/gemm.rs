@@ -1928,6 +1928,215 @@ pub(super) fn batched_wgrad(
     true
 }
 
+/// Fixed column-block width of the fused tied-CE backward (Path F1,
+/// `docs/PATH_F_FUSED_CE_PROPOSAL.md`). The block grid is a pure function of
+/// `vocab`, so every output element's accumulation order is independent of
+/// the thread partition (binding determinism rule from `947bc83`).
+const FUSED_CE_COL_BLOCK: usize = 4096;
+
+/// Rows per sub-block of the ghidden contribution GEMMs (mirrors the
+/// `CE_BLOCK_ROWS` cache economics of the blocked cross-entropy path).
+const FUSED_CE_ROW_BLOCK: usize = 128;
+
+/// Path F1 fused tied-CE backward, column-partitioned and cache-resident
+/// (see `docs/PATH_F_FUSED_CE_PROPOSAL.md`). One streaming pass over the
+/// probability cache produces BOTH gradients without ever materializing the
+/// full `[vocab, n]` transpose of the tall-`m` wgrad (the measured
+/// 0.30x-vs-MKL kernel):
+///
+/// - `gtable[v, :]  = sum_i probs[i, v] * h_scaled[i, :]`
+/// - `ghidden[i, :] = sum_v probs[i, v] * table[v, :]`
+///
+/// The vocab axis is cut into fixed-width [`FUSED_CE_COL_BLOCK`] column
+/// blocks (the last block absorbs the tail). Tasks receive contiguous
+/// ranges of whole blocks, so the partition only decides which blocks a
+/// task visits - never the block width or the accumulation order:
+///
+/// - each `gtable` row belongs to exactly one block and one nn product over
+///   `k = n` rows in ascending order - bit-identical for any partition;
+/// - each `ghidden` element is the sum of per-block partials added in
+///   ascending block order after the join - bit-identical for any
+///   partition.
+///
+/// Returns `false` when the FMA tier is off; the caller then keeps its
+/// legacy path. Raw (unscaled, uncorrected) gradients are written: the
+/// caller applies the per-row scale/shift and the target scatter.
+///
+/// Production entry point: fixed [`FUSED_CE_COL_BLOCK`] column blocks.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fused_ce_backward(
+    gtable: &mut [f32],
+    ghidden: &mut [f32],
+    probs: &[f32],
+    table: &[f32],
+    h_scaled: &[f32],
+    n: usize,
+    vocab: usize,
+    d: usize,
+) -> bool {
+    fused_ce_backward_with_block(
+        gtable,
+        ghidden,
+        probs,
+        table,
+        h_scaled,
+        n,
+        vocab,
+        d,
+        FUSED_CE_COL_BLOCK,
+    )
+}
+
+/// Test-visible core with an explicit column-block width so small-shape
+/// tests can exercise multi-block partitions, odd tails, and every thread
+/// count without a 32 MiB probability cache.
+#[allow(clippy::too_many_arguments)]
+fn fused_ce_backward_with_block(
+    gtable: &mut [f32],
+    ghidden: &mut [f32],
+    probs: &[f32],
+    table: &[f32],
+    h_scaled: &[f32],
+    n: usize,
+    vocab: usize,
+    d: usize,
+    col_block: usize,
+) -> bool {
+    if !fma_enabled() {
+        return false;
+    }
+    debug_assert_eq!(gtable.len(), vocab * d);
+    debug_assert_eq!(ghidden.len(), n * d);
+    debug_assert_eq!(probs.len(), n * vocab);
+    debug_assert_eq!(table.len(), vocab * d);
+    debug_assert_eq!(h_scaled.len(), n * d);
+    gtable.fill(0.0);
+    ghidden.fill(0.0);
+    if n == 0 || vocab == 0 || d == 0 {
+        return true;
+    }
+    let blocks = vocab.div_ceil(col_block);
+    let slices = parallel_threads().min(blocks).max(1);
+    let blocks_per_slice = blocks.div_ceil(slices);
+    let use_512 = avx512_enabled();
+
+    // One ghidden partial buffer per column block (the real CE shape costs
+    // `blocks * n * d` = 8 MiB), owned by the task that computes the block
+    // and reduced in ascending block order after the join.
+    let mut task_buffers: Vec<Vec<(usize, Vec<f32>)>> = vec![Vec::new(); slices];
+    for b in 0..blocks {
+        let slice = b / blocks_per_slice;
+        task_buffers[slice].push((b, vec![0.0f32; n * d]));
+    }
+
+    let gt_ptr = SendPtr(gtable.as_mut_ptr());
+
+    let joined: Vec<Vec<(usize, Vec<f32>)>> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for tasks in task_buffers {
+            handles.push(scope.spawn(move || {
+                // Reusable task-private scratch: the transposed probability
+                // block (`at`, L3-resident at 16 MiB), the packed sub-block
+                // panel and its product.
+                let mut at = vec![0.0f32; col_block * n];
+                let mut packed = vec![0.0f32; FUSED_CE_ROW_BLOCK * col_block];
+                let mut prod = vec![0.0f32; FUSED_CE_ROW_BLOCK * d];
+                let mut done: Vec<(usize, Vec<f32>)> = Vec::with_capacity(tasks.len());
+                for (b, mut partial) in tasks {
+                    let j0 = b * col_block;
+                    let cb = col_block.min(vocab - j0);
+                    // gtable block: small transpose of probs[0..n, j0..j0+cb)
+                    // consumed immediately, then ONE nn product - the block's
+                    // gtable rows are written exactly once (disjoint across
+                    // tasks).
+                    let at_block = &mut at[..cb * n];
+                    for i in 0..n {
+                        let src = &probs[i * vocab + j0..i * vocab + j0 + cb];
+                        for (j, &p) in src.iter().enumerate() {
+                            at_block[j * n + i] = p;
+                        }
+                    }
+                    // Safety: `c` covers exactly this block's disjoint
+                    // gtable rows; `a`/`b` are read-only; the process probe
+                    // confirmed avx2+fma (and avx512f when `use_512`).
+                    unsafe {
+                        let c = std::slice::from_raw_parts_mut(gt_ptr.get().add(j0 * d), cb * d);
+                        if use_512 {
+                            avx512::nn_rows(c, 0, at_block, h_scaled, cb, n, d);
+                        } else {
+                            fma::nn_rows(c, 0, at_block, h_scaled, cb, n, d);
+                        }
+                    }
+                    // ghidden partial: one nn product per fixed row
+                    // sub-block, accumulated into this block's private
+                    // buffer (rows are disjoint across sub-blocks).
+                    for rb in (0..n).step_by(FUSED_CE_ROW_BLOCK) {
+                        let rows = FUSED_CE_ROW_BLOCK.min(n - rb);
+                        let packed_block = &mut packed[..rows * cb];
+                        for r in 0..rows {
+                            packed_block[r * cb..(r + 1) * cb].copy_from_slice(
+                                &probs[(rb + r) * vocab + j0..(rb + r) * vocab + j0 + cb],
+                            );
+                        }
+                        // Safety: `prod` is task-private; `a`/`b` are
+                        // read-only; probe contract as above.
+                        unsafe {
+                            let prod_block = &mut prod[..rows * d];
+                            if use_512 {
+                                avx512::nn_rows(
+                                    prod_block,
+                                    0,
+                                    packed_block,
+                                    &table[j0 * d..(j0 + cb) * d],
+                                    rows,
+                                    cb,
+                                    d,
+                                );
+                            } else {
+                                fma::nn_rows(
+                                    prod_block,
+                                    0,
+                                    packed_block,
+                                    &table[j0 * d..(j0 + cb) * d],
+                                    rows,
+                                    cb,
+                                    d,
+                                );
+                            }
+                        }
+                        for (dst, &p) in partial[rb * d..(rb + rows) * d]
+                            .iter_mut()
+                            .zip(&prod[..rows * d])
+                        {
+                            *dst += p;
+                        }
+                    }
+                    done.push((b, partial));
+                }
+                done
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| match handle.join() {
+                Ok(done) => done,
+                Err(payload) => std::panic::resume_unwind(payload),
+            })
+            .collect()
+    });
+
+    // Deterministic reduction: ascending block order, regardless of which
+    // task produced which partial.
+    let mut partials: Vec<(usize, Vec<f32>)> = joined.into_iter().flatten().collect();
+    partials.sort_by_key(|(b, _)| *b);
+    for (_, partial) in partials {
+        for (dst, &p) in ghidden.iter_mut().zip(&partial) {
+            *dst += p;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2275,5 +2484,132 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Deterministic RNG shared by the fused-CE tests (same LCG pattern as
+    /// the rest of this module).
+    fn fused_ce_rng(seed: u64) -> impl FnMut() -> f32 {
+        let mut state = seed;
+        move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32 - 0.5
+        }
+    }
+
+    /// Path F1 correctness: the fused column-partitioned backward must
+    /// match a scalar f64 reference within accumulated-f32 tolerance, for
+    /// shapes with multiple column blocks and an odd tail (the real CE shape
+    /// has 8 blocks + no tail; 1000/384 gives 2 full + 232 tail).
+    #[test]
+    fn fused_ce_backward_matches_scalar_reference() {
+        if !fma_enabled() {
+            return;
+        }
+        for (n, vocab, d, col_block) in [
+            (200usize, 1000usize, 64usize, 384usize),
+            (128, 768, 32, 256),
+            (64, 300, 16, 128),
+            (1, 1, 8, 4096),
+        ] {
+            let mut next = fused_ce_rng(0x2026_1204_u64 + n as u64);
+            let probs: Vec<f32> = (0..n * vocab).map(|_| next().abs()).collect();
+            let table: Vec<f32> = (0..vocab * d).map(|_| next() * 0.25).collect();
+            let h_scaled: Vec<f32> = (0..n * d).map(|_| next() * 0.5).collect();
+
+            let mut gtable = vec![0.0f32; vocab * d];
+            let mut ghidden = vec![0.0f32; n * d];
+            assert!(fused_ce_backward_with_block(
+                &mut gtable,
+                &mut ghidden,
+                &probs,
+                &table,
+                &h_scaled,
+                n,
+                vocab,
+                d,
+                col_block
+            ));
+
+            // Scalar f64 reference.
+            for v in 0..vocab {
+                for l in 0..d {
+                    let mut acc = 0.0f64;
+                    for i in 0..n {
+                        acc += f64::from(probs[i * vocab + v]) * f64::from(h_scaled[i * d + l]);
+                    }
+                    let got = gtable[v * d + l];
+                    assert!(
+                        (f64::from(got) - acc).abs() <= 1e-4 + 1e-3 * acc.abs(),
+                        "gtable n={n} vocab={vocab} d={d} cb={col_block} v={v} l={l}: got={got} want={acc}"
+                    );
+                }
+            }
+            for i in 0..n {
+                for l in 0..d {
+                    let mut acc = 0.0f64;
+                    for v in 0..vocab {
+                        acc += f64::from(probs[i * vocab + v]) * f64::from(table[v * d + l]);
+                    }
+                    let got = ghidden[i * d + l];
+                    assert!(
+                        (f64::from(got) - acc).abs() <= 1e-4 + 1e-3 * acc.abs(),
+                        "ghidden n={n} vocab={vocab} d={d} cb={col_block} i={i} l={l}: got={got} want={acc}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Binding determinism rule (see `947bc83`): the fused backward must be
+    /// bit-identical for every parallel partition width. Blocks are fixed
+    /// width and the reduction walks blocks in ascending order, so the
+    /// thread partition only decides which blocks a task visits.
+    #[test]
+    fn fused_ce_backward_bit_identical_across_thread_counts() {
+        if !fma_enabled() {
+            return;
+        }
+        let (n, vocab, d, col_block) = (192usize, 1500usize, 64usize, 384usize);
+        let mut next = fused_ce_rng(0x5EED_2026_u64);
+        let probs: Vec<f32> = (0..n * vocab).map(|_| next().abs()).collect();
+        let table: Vec<f32> = (0..vocab * d).map(|_| next() * 0.25).collect();
+        let h_scaled: Vec<f32> = (0..n * d).map(|_| next() * 0.5).collect();
+
+        let run = || -> (Vec<f32>, Vec<f32>) {
+            let mut gtable = vec![0.0f32; vocab * d];
+            let mut ghidden = vec![0.0f32; n * d];
+            assert!(fused_ce_backward_with_block(
+                &mut gtable,
+                &mut ghidden,
+                &probs,
+                &table,
+                &h_scaled,
+                n,
+                vocab,
+                d,
+                col_block
+            ));
+            (gtable, ghidden)
+        };
+
+        let baseline = run();
+        for &threads in &[1usize, 2, 3, 5, 8, 16] {
+            crate::set_forced_parallel_threads(threads);
+            let candidate = run();
+            assert_eq!(
+                candidate.0, baseline.0,
+                "fused gtable differs at forced threads={threads}"
+            );
+            assert_eq!(
+                candidate.1, baseline.1,
+                "fused ghidden differs at threads={threads}"
+            );
+        }
+        crate::set_forced_parallel_threads(0);
+        let restored = run();
+        assert_eq!(restored.0, baseline.0, "hook restore must return to auto");
+        assert_eq!(restored.1, baseline.1);
     }
 }

@@ -1,12 +1,49 @@
 # Proposal: Path F — Fused Tied-CE Backward (Column-Partitioned, Cache-Resident)
 
-Status: **PROPOSED** (not yet agreed, not yet implemented). Decisions required
-BEFORE any gate number produced by this path is used: D-0008 (arithmetic changes
-rounding; failing-gate discipline), D-0022 Rev 2 (CPU trainer acceleration
-campaign; K6 honest FAIL record). Related: `docs/BF16_PROBS_PROPOSAL.md`
-(Path P executed, NON-WIN — Path F is now the only remaining route),
-`docs/PERFORMANCE.md` (slices 1–11 + the bf16 non-win record),
+Status: **EXECUTED — F1 NON-WIN, Path F1 closed (2026-12-04)**. The F1 kernel
+ships behind `BYVA_TRAIN_FUSED_CE=1` (default OFF, same disposition as the
+Path P bf16 cache) and the A/B record below was produced with the
+decision rule agreed BEFORE the experiment. Decisions referenced:
+D-0008 (arithmetic changes rounding; failing-gate discipline), D-0022 Rev 2
+(CPU trainer acceleration campaign; K6 honest FAIL record). Related:
+`docs/BF16_PROBS_PROPOSAL.md` (Path P executed, NON-WIN),
+`docs/PERFORMANCE.md` (slices 1–11 + the bf16 and fused-CE non-win records),
 fresh 2026-12-04 verification run recorded in memory "Progress byva-v1".
+
+## F1 A/B record (2026-12-04, `training/bench_fused_ce_ab.py`)
+
+Protocol per the design section below: 5 interleaved A/B pairs x 40 steps,
+TINY-parity model flags, seed 1, paired full-precision checkpoint diff over
+11,571,712 params.
+
+| Arm | p50 ms/step | p95 ms/step | final loss (x5) |
+|---|---|---|---|
+| A legacy blocked | 765.5 | 876.8 | 3.6067 (identical x5) |
+| B fused columns | 798.0 | 932.4 | 3.6060 (identical x5) |
+
+- p50 ratio fused/legacy: **1.042** (+32.5 ms/step) — per-pair mixed
+  (legacy faster in 4/5 pairs), entirely inside the box noise band
+  (+-15-30%): **no measurable win**.
+- Paired parity: worst max-abs loss diff **7.040e-04** (gate 5e-3, PASS);
+  worst max-abs weight diff **1.054e-03** vs gate 1e-3 — **marginal FAIL**
+  (f32 accumulation-order divergence over 40 un-warmed steps at lr 1e-3;
+  recorded as-is, no gate relaxation).
+- Decision (rule branch 3, with branch 2 also failing on speed):
+  **F1 is closed as NON-WIN. Default stays OFF.** The PyTorch-architecture
+  research that motivated F1 (MKL serves transposed GEMM operands via CBLAS
+  flags with no materialized transpose; confirmed via runtime profiling,
+  binary symbols, and source) stands, but on this codebase the blocked
+  transpose+nn flow is not beaten by small-block fusion at the protocol
+  shape.
+
+Post-experiment interpretation (not a result): the fused ghidden pass packs
+`probs[rb, j0:j1]` into contiguous panels before the nn kernel — that copy
+(~128 MB per full sweep) likely cancels the transpose savings the design
+projected for gtable. A strided-input nn kernel could remove the copy, but
+that is a new kernel family (F2 territory) and the marginal parity miss plus
+the mixed per-pair timing give no evidence it would clear the >=10% adopt
+bar. Per the agreed rule, the next acceleration lever is NOT more tied-CE
+data-flow surgery; see `docs/PERFORMANCE.md` for the re-ranked backlog.
 
 ## Problem statement
 
