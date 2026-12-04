@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `docs/PROPOSAL_RUST_TRAINING.md` — new "Prior art for the other components"
+  section (2026-12-04 web survey): records published prior art for K2
+  (tied-logit-free CE: mgmalek 2023, Liger-Kernel arXiv:2410.10989, Apple CCE
+  arXiv:2411.09009), K4 (token-budget batching / sequence packing, e.g.
+  arXiv:2107.02027 and production frameworks), K1 (compiled-step direction),
+  and cross-thread determinism (Megatron deterministic mode, RepDL
+  arXiv:2510.09180) — ne2410 stays an independent implementation with cited
+  prior art, not a novelty claim.
 - `training/research/hybrid_adamw/` — exploratory reference material for a
   hybrid training step: a dependency-free Rust AdamW cdylib
   (`adamw_rust.rs`) updating torch tensor memory in-place (zero-copy via

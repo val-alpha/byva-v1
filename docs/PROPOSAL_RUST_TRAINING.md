@@ -66,6 +66,37 @@ Common optimizers pay either in step-scale stability (SGD-momentum) or in per-pa
 - **Small-batch caution**: benchmarking work ([arXiv:2509.01440](https://arxiv.org/abs/2509.01440)) finds sign-based methods' advantage widens with batch size but shrinks or vanishes at small batch sizes — directly relevant to the TINY smoke runs at batch 8. The hypothesis to validate at R5 is that the per-layer trust ratio mitigates this by making update magnitude layer-adaptive rather than uniform. This is why SignTrust ships behind a flag rather than as the default.
 - **Baseline choice**: AdamW remains the dominant optimizer for LLM pretraining, so it is both the default (Option 1) and the parity baseline.
 
+### Prior art for the other components (web survey, 2026-12-04)
+
+The components above are BYVA's independent design and implementation; where a
+technique also exists in published prior art, it is recorded here and cited,
+not claimed as new (D-0008):
+
+- **K2 tied-logit-free CE** — the concept of computing cross-entropy without
+  materializing the full logits matrix is published: the
+  efficient-cross-entropy approach (mgmalek, 2023), the Liger-Kernel fused
+  linear cross-entropy (arXiv:2410.10989, 2024), and Apple's Cut
+  Cross-Entropy (arXiv:2411.09009, ICLR 2025). The ne2410 kernel was designed
+  independently from its own proposal and parity-gated against the PyTorch
+  reference; the concept itself is not claimed as new.
+- **K4 token-budget batching** — batching/packing to a constant token budget
+  is standard LLM-pretraining practice (sequence packing and dynamic
+  token-budget batching in production frameworks, e.g. NVIDIA NeMo's packed
+  sequences and dynamic batching; bin-packing formalization in
+  arXiv:2107.02027). The ne2410 implementation over the deterministic D-0012
+  shard stream is BYVA's own; the batching idea is not claimed as new.
+- **K1 compiled step** — compiling the training step into a static plan to
+  remove dispatch overhead is an established direction (torch.compile kernel
+  fusion and buffer reuse; graph-based frameworks such as tinygrad). The
+  ne2410 static plan with its pinned `--explain-step` audit trail over a
+  flat preallocated CPU arena is BYVA's own engineering.
+- **Determinism across thread counts** — fixed reduction order for
+  reproducible training is an active published topic (e.g. Megatron's
+  deterministic mode; Microsoft RepDL, arXiv:2510.09180). The ne2410 binding
+  rule (fixed-width blocks; the partition only selects which blocks a task
+  visits) with its byte-identical {1,2,3,5,8,16}-thread regression suite is
+  BYVA's own verification discipline.
+
 ### K4 — Token-budget batching: constant-FLOPs steps
 
 - Steps are budgeted by **tokens per step** (fixed token budget), not a fixed sequence count: batches are packed to the budget from the deterministic shard stream (document order from the D-0012 manifest). Every step does (approximately) the same FLOPs — step latency is flat and predictable, checkpoint cadence is time-predictable, and there is no padding waste.
