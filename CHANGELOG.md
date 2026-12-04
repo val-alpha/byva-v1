@@ -5,6 +5,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `BYVA_TRAIN_BF16_PROBS=1` experiment flag (default OFF): stores the tied-CE
+  probability cache as bf16 with inline widening in the GEMM kernels, plus
+  `training/bench_bf16_ab.py` — an interleaved A/B harness (f32 vs bf16,
+  paired numeric checkpoint comparison) implementing the
+  `docs/BF16_PROBS_PROPOSAL.md` protocol.
+
+### Performance (recorded non-win)
+
+- bf16 probs A/B executed: arm B is 7.1% slower p50 and loses in 5/5
+  interleaved pairs; Path P (low-precision probs cache) is closed as a
+  non-win, Path F (fused tied-CE) remains the only route toward K6. Full
+  numbers and interpretation in `docs/PERFORMANCE.md`.
+
 ## [0.1.0] - 2026-12-04
 
 First tagged release of **byva-v1**: a from-scratch, bilingual (Indonesian +

@@ -64,12 +64,12 @@ enum Op {
     CrossEntropyTied {
         targets: Vec<u32>,
         stats: Vec<CeRowStat>,
-        probs: Option<Arc<Vec<f32>>>,
+        probs: Option<CachedProbs>,
     },
     CrossEntropyTiedMasked {
         targets: Vec<u32>,
         stats: Vec<CeRowStat>,
-        probs: Option<Arc<Vec<f32>>>,
+        probs: Option<CachedProbs>,
         weights: Vec<f32>,
         weight_sum: f64,
     },
@@ -218,18 +218,76 @@ fn fast_ce_active(n: usize, vocab: usize) -> bool {
         .is_some_and(|bytes| bytes <= FAST_CE_MAX_PROB_BYTES)
 }
 
+/// bf16-probs experiment gate (D-0022 Path P A/B): `BYVA_TRAIN_BF16_PROBS=1`
+/// stores the tied-CE probability cache as bf16 (`u16` bit patterns) and
+/// widens at load inside the GEMM kernels. Default OFF, which keeps the f32
+/// path bit-identical. Test-only override hook: the flag is a plain atomic so
+/// unit tests can toggle it without process-env races.
+static BF16_PROBS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BF16_PROBS_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn bf16_probs_enabled() -> bool {
+    BF16_PROBS_INIT.get_or_init(|| {
+        if std::env::var("BYVA_TRAIN_BF16_PROBS").ok().as_deref() == Some("1") {
+            BF16_PROBS.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    BF16_PROBS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Round one f32 to the nearest f32 value that is exactly representable in
+/// bf16 (round-to-nearest-even on the dropped 16 bits). NaN/Inf propagate
+/// through the bit truncation unchanged in practice (probs are finite, but
+/// the conversion stays total).
+#[inline]
+fn round_to_bf16(value: f32) -> f32 {
+    f32::from_bits(quantize_bf16_bits(value.to_bits()))
+}
+
+/// f32 bits -> bf16-rounded f32 bits (round-to-nearest-even).
+#[inline]
+fn quantize_bf16_bits(bits: u32) -> u32 {
+    let rounding_bias = 0x7fff_u32 + ((bits >> 16) & 1);
+    (bits.wrapping_add(rounding_bias)) & 0xffff_0000
+}
+
+/// f32 -> bf16 bit pattern (`u16`), round-to-nearest-even.
+#[inline]
+fn quantize_bf16(value: f32) -> u16 {
+    (quantize_bf16_bits(value.to_bits()) >> 16) as u16
+}
+
+/// Cached probability matrix of the blocked cross-entropy fast path: f32 by
+/// default, bf16 (`u16` bit patterns) under the bf16-probs experiment flag.
+#[derive(Clone, Debug)]
+enum CachedProbs {
+    F32(Arc<Vec<f32>>),
+    Bf16(Arc<Vec<u16>>),
+}
+
 /// Forward cross-entropy sweep: per-row statistics plus, on the blocked fast
 /// path, the cached per-row exponentials `exp(logit - max)` that the blocked
-/// backward reuses instead of recomputing logits.
+/// backward reuses instead of recomputing logits. Under the bf16-probs flag
+/// the cache stores bf16 bit patterns; the row statistics are computed from
+/// the bf16-rounded values so loss and gradients share one probability
+/// definition.
 fn ce_forward(
     hidden_data: &[f32],
     table_data: &[f32],
     targets: &[u32],
     dims: CeDims,
-) -> (Vec<CeRowStat>, Option<Arc<Vec<f32>>>) {
+) -> (Vec<CeRowStat>, Option<CachedProbs>) {
     if fast_ce_active(dims.n, dims.vocab) {
         let (rows, probs) = ce_forward_blocked(hidden_data, table_data, targets, dims);
-        (rows, Some(Arc::new(probs)))
+        if bf16_probs_enabled() {
+            // The rows were already rounded to bf16-representable values inside
+            // the softmax sweep (loss and gradients share one probability
+            // definition), so this storage pass is an exact bit truncation.
+            let quantized: Vec<u16> = probs.iter().map(|&value| quantize_bf16(value)).collect();
+            (rows, Some(CachedProbs::Bf16(Arc::new(quantized))))
+        } else {
+            (rows, Some(CachedProbs::F32(Arc::new(probs))))
+        }
     } else {
         (
             ce_forward_stats(hidden_data, table_data, targets, dims.n, dims.d, dims.vocab),
@@ -386,11 +444,12 @@ fn ce_softmax_task(
     fast: bool,
 ) {
     let vocab = dims.vocab;
+    let bf16 = bf16_probs_enabled();
     for (r, stat) in rows_chunk.iter_mut().enumerate() {
         let row = row_offset + r;
         let slot = &mut probs[r * vocab..(r + 1) * vocab];
         let target_logit = slot[targets[row] as usize];
-        let (max, sum) = if fast {
+        let (max, mut sum) = if fast {
             // Safety: `fast` is only set when `fma_enabled()` probed
             // `avx2` and `fma`.
             unsafe { softmax_avx2::softmax_row(slot) }
@@ -409,6 +468,24 @@ fn ce_softmax_task(
             }
             (max, sum)
         };
+        if bf16 {
+            // bf16-probs arm: round the exponentials to bf16 FIRST, then
+            // re-derive the sum from the rounded values, so the loss and the
+            // cached probabilities the backward consumes share one
+            // probability definition (one extra deterministic sweep per row;
+            // its cost is part of arm B's measurement). `max` stays the
+            // logit maximum - the rounding happens after the max shift, so
+            // the largest rounded exponential is exactly 1.0 and the loss
+            // formula `max + ln(sum) - target_logit` keeps its reference
+            // point.
+            for value in slot.iter_mut() {
+                *value = round_to_bf16(*value);
+            }
+            sum = 0.0f64;
+            for &value in slot.iter() {
+                sum += f64::from(value);
+            }
+        }
         *stat = CeRowStat {
             max,
             sum,
@@ -525,6 +602,125 @@ fn ce_backward_blocked(
                 let target = targets[i] as usize;
                 let inverse = (1.0 / stats[i].sum) as f32;
                 let p_slice = &probs[i * vocab + first_row..i * vocab + first_row + row_count];
+                for (r, &e) in p_slice.iter().enumerate() {
+                    let j = first_row + r;
+                    let p = e * inverse;
+                    let delta = if j == target { scale } else { 0.0 };
+                    let coefficient = (scale * f64::from(p) - delta) as f32;
+                    let g_row = &mut chunk[r * d..(r + 1) * d];
+                    axpy_row(g_row, coefficient, hidden_row);
+                }
+            }
+        });
+    }
+    (ghidden, gtable)
+}
+
+fn ce_backward_blocked_bf16(
+    hidden_data: &[f32],
+    table_data: &[f32],
+    targets: &[u32],
+    stats: &[CeRowStat],
+    row_scale: &[f64],
+    probs: &[u16],
+    dims: CeDims,
+) -> (Vec<f32>, Vec<f32>) {
+    let (n, d, vocab) = (dims.n, dims.d, dims.vocab);
+    let mut ghidden = vec![0.0f32; n * d];
+    const GHIDDEN_BLOCK_ROWS: usize = 128;
+    if gemm::fma_enabled() {
+        // FMA tier: ghidden = probs x table as one register-tiled nn product
+        // (k over the full vocab), then the same per-row scale/shift. The
+        // inverse is applied once per element instead of per accumulation
+        // term, so rounding differs from the axpy tier.
+        let mut raw = vec![0.0f32; n * d];
+        gemm::batched_nn_bf16(&mut raw, probs, table_data, 1, n, vocab, d);
+        for (i, row) in ghidden.chunks_mut(d).enumerate() {
+            let scale = row_scale[i];
+            let inverse = (1.0 / stats[i].sum) as f32;
+            let target = targets[i] as usize;
+            for (l, slot) in row.iter_mut().enumerate() {
+                let w = raw[i * d + l] * inverse;
+                *slot = (scale * f64::from(w - table_data[target * d + l])) as f32;
+            }
+        }
+    } else {
+        for_each_chunk_mut(&mut ghidden, GHIDDEN_BLOCK_ROWS * d, |start, chunk| {
+            let row_start = start / d;
+            let row_count = chunk.len() / d;
+            let mut acc = vec![0.0f32; row_count * d];
+            let mut j = 0;
+            while j < vocab {
+                let j_end = (j + 32).min(vocab);
+                for r in 0..row_count {
+                    let i = row_start + r;
+                    let inverse = (1.0 / stats[i].sum) as f32;
+                    let acc_row = &mut acc[r * d..(r + 1) * d];
+                    for (offset, &bits) in
+                        probs[i * vocab + j..i * vocab + j_end].iter().enumerate()
+                    {
+                        let e = gemm::widen_bf16(bits);
+                        let t_row = &table_data[(j + offset) * d..(j + offset + 1) * d];
+                        axpy_row(acc_row, e * inverse, t_row);
+                    }
+                }
+                j = j_end;
+            }
+            for r in 0..row_count {
+                let i = row_start + r;
+                let scale = row_scale[i];
+                let target = targets[i] as usize;
+                let target_row = &table_data[target * d..(target + 1) * d];
+                let out = &mut chunk[r * d..(r + 1) * d];
+                for (slot, (w, t)) in out
+                    .iter_mut()
+                    .zip(acc[r * d..(r + 1) * d].iter().zip(target_row))
+                {
+                    *slot = (scale * f64::from(w - t)) as f32;
+                }
+            }
+        });
+    }
+    let mut gtable = vec![0.0f32; vocab * d];
+    if gemm::fma_enabled() {
+        // FMA tier: split the coefficient so the outer-product wgrad kernel
+        // can consume `probs` directly: gtable[j, l] = sum_i p_ij * s_i *
+        // h_i[l] (via a scaled hidden copy) minus the target scatter
+        // sum_i s_i * h_i[l]. The coefficient rounding differs slightly
+        // from the axpy tier (which folds (scale*p - delta) into one f32
+        // before the multiply).
+        let mut h_scaled = vec![0.0f32; n * d];
+        for (i, row) in h_scaled.chunks_mut(d).enumerate() {
+            let coef = (row_scale[i] / stats[i].sum) as f32;
+            for (l, slot) in row.iter_mut().enumerate() {
+                *slot = coef * hidden_data[i * d + l];
+            }
+        }
+        gemm::batched_wgrad_bf16(&mut gtable, probs, &h_scaled, 1, n, vocab, d);
+        for i in 0..n {
+            let target = targets[i] as usize;
+            let g_row = &mut gtable[target * d..(target + 1) * d];
+            let hidden_row = &hidden_data[i * d..(i + 1) * d];
+            axpy_row(g_row, -(row_scale[i] as f32), hidden_row);
+        }
+    } else {
+        for_each_chunk_mut(&mut gtable, 8 * d, |start, chunk| {
+            let first_row = start / d;
+            let row_count = chunk.len() / d;
+            for r in 0..row_count {
+                let g_row = &mut chunk[r * d..(r + 1) * d];
+                for slot in g_row.iter_mut() {
+                    *slot = 0.0;
+                }
+            }
+            for i in 0..n {
+                let hidden_row = &hidden_data[i * d..(i + 1) * d];
+                let scale = row_scale[i];
+                let target = targets[i] as usize;
+                let inverse = (1.0 / stats[i].sum) as f32;
+                let p_slice = &probs[i * vocab + first_row..i * vocab + first_row + row_count];
+                let p_wide: Vec<f32> = p_slice.iter().map(|&bits| gemm::widen_bf16(bits)).collect();
+                let p_slice: &[f32] = &p_wide;
                 for (r, &e) in p_slice.iter().enumerate() {
                     let j = first_row + r;
                     let p = e * inverse;
@@ -1452,14 +1648,15 @@ impl Graph {
     }
 
     /// Shared cross-entropy backward dispatch: the blocked fast path when the
-    /// forward cached probabilities, the streaming path otherwise.
+    /// forward cached probabilities (f32 or bf16 arm), the streaming path
+    /// otherwise.
     fn ce_backward_with_probs(
         &self,
         inputs: &[NodeId],
         targets: &[u32],
         stats: &[CeRowStat],
         row_scale: &[f64],
-        probs: Option<&Arc<Vec<f32>>>,
+        probs: Option<&CachedProbs>,
     ) -> Result<(Vec<f32>, Vec<f32>), AutodiffError> {
         let Some(probs) = probs else {
             return self.ce_backward_shared(inputs, targets, stats, row_scale);
@@ -1473,9 +1670,14 @@ impl Graph {
             d: hidden_shape[1],
             vocab: table_shape[0],
         };
-        Ok(ce_backward_blocked(
-            hidden, table, targets, stats, row_scale, probs, dims,
-        ))
+        Ok(match probs {
+            CachedProbs::F32(data) => {
+                ce_backward_blocked(hidden, table, targets, stats, row_scale, data, dims)
+            }
+            CachedProbs::Bf16(data) => {
+                ce_backward_blocked_bf16(hidden, table, targets, stats, row_scale, data, dims)
+            }
+        })
     }
 
     /// Shared cross-entropy backward: per-row gradient scales are given by
@@ -3127,6 +3329,140 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod bf16_probs_tests {
+    use super::*;
+
+    /// Round-trip: widening a quantized value is exact, and re-quantizing an
+    /// already-bf16-representable value is the identity.
+    #[test]
+    fn quantize_widen_round_trip() {
+        let mut state = 0x5eed_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32
+        };
+        for _ in 0..10_000 {
+            let value = next();
+            let bits = quantize_bf16(value);
+            let widened = gemm::widen_bf16(bits);
+            // Widening is exact, so re-quantizing recovers the same pattern.
+            assert_eq!(quantize_bf16(widened), bits);
+            // The widened value differs from the original by at most one bf16
+            // ulp: relative error bounded by 2^-8 for normal values.
+            let diff = (widened - value).abs();
+            let scale = value.abs().max(f32::MIN_POSITIVE);
+            assert!(diff / scale <= 0.004, "value={value} widened={widened}");
+        }
+        // Exact for bf16-representable inputs.
+        for &value in &[0.0f32, 1.0, 0.5, 0.25, 1.0 / 128.0, 2.0 / 3.0 * 0.0 + 0.75] {
+            let bits = quantize_bf16(value);
+            assert_eq!(gemm::widen_bf16(bits), value);
+        }
+    }
+
+    /// Monotonic: quantization never reverses order (RNE is monotonic).
+    #[test]
+    fn quantize_is_monotonic() {
+        let mut previous = quantize_bf16(0.0);
+        for step in 0..100_000 {
+            let value = (step as f32) * 1e-5;
+            let bits = quantize_bf16(value);
+            assert!(bits >= previous, "order reversed at {value}");
+            previous = bits;
+        }
+    }
+
+    /// End-to-end A/B on one cross-entropy node: the f32 arm (flag off) must
+    /// stay bit-identical to itself across toggles, and the bf16 arm must be
+    /// deterministic, finite, and within a loose deviation bound. The exact
+    /// deviation is RECORDED (printed), not asserted tightly - the bound here
+    /// only catches gross breakage.
+    #[test]
+    fn ce_bf16_arm_deterministic_and_close() {
+        let (n, d, vocab) = (24usize, 8usize, 64usize);
+        let mut state = 0x20261204_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32 - 0.5
+        };
+        let hidden: Vec<f32> = (0..n * d).map(|_| next()).collect();
+        let table: Vec<f32> = (0..vocab * d).map(|_| next() * 0.25).collect();
+        let targets: Vec<u32> = (0..n).map(|i| (i * 7 % vocab) as u32).collect();
+
+        let run = |bf16: bool| -> (f32, Vec<f32>, Vec<f32>) {
+            BF16_PROBS.store(bf16, std::sync::atomic::Ordering::Relaxed);
+            let mut graph = Graph::new();
+            let h = graph
+                .leaf(&[n, d], hidden.clone())
+                .unwrap_or_else(|e| panic!("{e}"));
+            let t = graph
+                .leaf(&[vocab, d], table.clone())
+                .unwrap_or_else(|e| panic!("{e}"));
+            let loss = graph
+                .cross_entropy_tied(h, t, &targets)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let loss_value = graph.value(loss).unwrap_or_else(|e| panic!("{e}")).data()[0];
+            graph.backward(loss).unwrap_or_else(|e| panic!("{e}"));
+            let ghidden = graph
+                .grad(h)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .unwrap_or_else(|| panic!("hidden must have a gradient"))
+                .to_vec();
+            let gtable = graph
+                .grad(t)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .unwrap_or_else(|| panic!("table must have a gradient"))
+                .to_vec();
+            (loss_value, ghidden, gtable)
+        };
+
+        // Flag off twice: bit-identical.
+        let (loss_a1, gh_a1, gt_a1) = run(false);
+        let (loss_a2, gh_a2, gt_a2) = run(false);
+        assert_eq!(loss_a1.to_bits(), loss_a2.to_bits());
+        assert_eq!(gh_a1, gh_a2);
+        assert_eq!(gt_a1, gt_a2);
+
+        // bf16 arm twice: bit-identical within the arm (deterministic).
+        let (loss_b1, gh_b1, gt_b1) = run(true);
+        let (loss_b2, gh_b2, gt_b2) = run(true);
+        assert_eq!(loss_b1.to_bits(), loss_b2.to_bits());
+        assert_eq!(gh_b1, gh_b2);
+        assert_eq!(gt_b1, gt_b2);
+
+        // Restore the default (flag off) for the rest of the process.
+        BF16_PROBS.store(false, std::sync::atomic::Ordering::Relaxed);
+
+        // Arm B deviation from arm A: finite and small (bf16 ~2^-8 relative
+        // on probs; gradients are differences of bounded quantities).
+        assert!(loss_b1.is_finite() && loss_b1 >= 0.0);
+        let loss_diff = (loss_b1 - loss_a1).abs();
+        eprintln!("bf16 A/B: loss f32={loss_a1:.6} bf16={loss_b1:.6} diff={loss_diff:.3e}");
+        assert!(loss_diff < 1e-2, "loss deviation too large: {loss_diff}");
+        for (index, (a, b)) in gh_b1.iter().zip(&gh_a1).enumerate() {
+            assert!(b.is_finite());
+            let diff = (a - b).abs();
+            assert!(
+                diff <= 1e-2 + 4.0 * a.abs(),
+                "ghidden[{index}] deviates: f32={a} bf16={b}"
+            );
+        }
+        for (index, (a, b)) in gt_b1.iter().zip(&gt_a1).enumerate() {
+            assert!(b.is_finite());
+            let diff = (a - b).abs();
+            assert!(
+                diff <= 1e-2 + 4.0 * a.abs(),
+                "gtable[{index}] deviates: f32={a} bf16={b}"
+            );
         }
     }
 }

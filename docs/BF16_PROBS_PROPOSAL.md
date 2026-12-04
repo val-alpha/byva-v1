@@ -1,6 +1,13 @@
 # Proposal: A/B Experiment — bf16 Probs in the Tied-CE Path
 
-Status: PROPOSAL (no code, no decision yet), 2026-12-04.
+Status: **EXECUTED — NON-WIN, Path P closed** (2026-12-04). The experiment was
+implemented behind `BYVA_TRAIN_BF16_PROBS=1` (default OFF) and run per the
+design below with the decision rule agreed before running. Result: arm B
+(bf16 probs) is **7.1% slower p50 and loses in 5/5 interleaved pairs**; parity
+observations are recorded in `docs/PERFORMANCE.md` ("Trainer probe: bf16 probs
+A/B"). Per decision-rule branch 3 the non-win is recorded and Path P is
+stopped; Path F (fused tied-CE) remains the only remaining route toward K6.
+Original proposal text follows, unchanged, for the record.
 Decisions required: D-0008 (failing-gate discipline / documented exception),
 D-0022 Rev 2 (CPU trainer acceleration campaign, K6 gate).
 Related: `docs/PERFORMANCE.md` (slices 1-11, K6 honest FAIL record),

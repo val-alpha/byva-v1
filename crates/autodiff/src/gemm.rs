@@ -68,6 +68,14 @@ pub(super) fn fma_enabled() -> bool {
     })
 }
 
+/// Widen one bf16 value (bit pattern in the low 16 bits) to f32. bf16 is a
+/// truncated f32, so the widening is exact: converting back yields precisely
+/// the value that was rounded into it.
+#[inline]
+pub(super) fn widen_bf16(value: u16) -> f32 {
+    f32::from_bits(u32::from(value) << 16)
+}
+
 /// k-block width of the `nn` kernel: one `B` block stays L2-resident while
 /// every row tile sweeps it, and the output tiles are read-modify-written
 /// once per block.
@@ -682,6 +690,207 @@ mod fma {
             }
         }
     }
+    /// bf16-`a` twin: identical loop nest, tile geometry, and accumulation
+    /// order to the f32 kernel; the only difference is that `a` elements are
+    /// widened from bf16 (`u16` bit pattern) at load. With bf16-representable
+    /// `a` values the result is bit-identical to the f32 kernel over the same
+    /// values.
+    /// `c[i, j] = sum_l a[i, l] * b[l, j]` for `rows` batch-local rows,
+    /// written into `c` starting at row `c_row_base`. 6x16 register tiles (12
+    /// ymm accumulators) keep the FMA:load ratio near the 2-FMA/cycle roof:
+    /// per `l`, 2 `b` loads + 6 broadcasts feed 12 FMAs. Loop nest is
+    /// `k-block -> 48-row block -> column tile -> row tile`: k-blocking (KB)
+    /// keeps one `B` block L2-resident, and the 48-row block makes the
+    /// `B[jt]` column slice (KB x 16 x 4 B = 32 KB) L1-resident across the 8
+    /// row tiles of the block while the `a` row block (48 x KB x 4 B =
+    /// 96 KB) stays L2-resident across the column sweep - both operands
+    /// stream from L3/DRAM ~once. Output tiles are read-modify-written once
+    /// per k-block. Edge rows/columns fall back to a scalar sweep with the
+    /// same RMW semantics. The loop reordering does not change any output
+    /// element's accumulation order (k-blocks and in-block `l` sweeps are
+    /// in the same sequence), so results are bit-identical to the previous
+    /// row-tile-outer nest.
+    ///
+    /// Safety: the process probe must have confirmed `avx2` and `fma`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(super) unsafe fn nn_rows_bf16(
+        c: &mut [f32],
+        c_row_base: usize,
+        a: &[u16],
+        b: &[f32],
+        rows: usize,
+        k: usize,
+        n: usize,
+    ) {
+        // Safety: guaranteed by the caller contract (see module docs).
+        unsafe {
+            let a_ptr = a.as_ptr();
+            let b_ptr = b.as_ptr();
+            let c_ptr = c.as_mut_ptr();
+            let rows6 = rows - rows % 6;
+            let n16 = n - n % 16;
+            const ROW_BLOCK: usize = 48; // row tiles; multiple of 6
+            let mut kb = 0;
+            while kb < k {
+                let k_end = KB.min(k - kb);
+                let rmw = kb != 0;
+                let mut itb = 0;
+                while itb < rows6 {
+                    let ib_end = (itb + ROW_BLOCK).min(rows6);
+                    let mut jt = 0;
+                    while jt < n16 {
+                        let mut it = itb;
+                        while it < ib_end {
+                            let mut acc = [[_mm256_setzero_ps(); 2]; 6];
+                            for l in kb..kb + k_end {
+                                let bv0 = _mm256_loadu_ps(b_ptr.add(l * n + jt));
+                                let bv1 = _mm256_loadu_ps(b_ptr.add(l * n + jt + 8));
+                                for r in 0..6 {
+                                    let av = _mm256_set1_ps(super::widen_bf16(
+                                        *a_ptr.add((it + r) * k + l),
+                                    ));
+                                    acc[r][0] = _mm256_fmadd_ps(av, bv0, acc[r][0]);
+                                    acc[r][1] = _mm256_fmadd_ps(av, bv1, acc[r][1]);
+                                }
+                            }
+                            for r in 0..6 {
+                                let slot0 = c_ptr.add((c_row_base + it + r) * n + jt);
+                                let slot1 = c_ptr.add((c_row_base + it + r) * n + jt + 8);
+                                if rmw {
+                                    _mm256_storeu_ps(
+                                        slot0,
+                                        _mm256_add_ps(_mm256_loadu_ps(slot0), acc[r][0]),
+                                    );
+                                    _mm256_storeu_ps(
+                                        slot1,
+                                        _mm256_add_ps(_mm256_loadu_ps(slot1), acc[r][1]),
+                                    );
+                                } else {
+                                    _mm256_storeu_ps(slot0, acc[r][0]);
+                                    _mm256_storeu_ps(slot1, acc[r][1]);
+                                }
+                            }
+                            it += 6;
+                        }
+                        jt += 16;
+                    }
+                    itb += ROW_BLOCK;
+                }
+                // Edge region: everything the full tiles did not cover.
+                for i in 0..rows {
+                    let j_start = if i >= rows6 { 0 } else { n16 };
+                    for j in j_start..n {
+                        let slot = (c_row_base + i) * n + j;
+                        let mut sum = if rmw { c[slot] } else { 0.0 };
+                        for l in kb..kb + k_end {
+                            sum += super::widen_bf16(a[i * k + l]) * b[l * n + j];
+                        }
+                        c[slot] = sum;
+                    }
+                }
+                kb += k_end;
+            }
+        }
+    }
+
+    /// bf16-`a` twin: identical loop nest, tile geometry, and accumulation
+    /// order to the f32 kernel; the only difference is that `a` elements are
+    /// widened from bf16 (`u16` bit pattern) at load. With bf16-representable
+    /// `a` values the result is bit-identical to the f32 kernel over the same
+    /// values.
+    /// `c[l, j] = sum_i a[i, l] * g[i, j]` for output rows `[l0, l1)`.
+    /// 6x16 register tiles; loop order is `jt` outer, `lt` middle, `i` inner
+    /// in blocks of `IB = 128`: the `a` column tile (`m` lines of 64 B, one
+    /// per `i`) stays L1-resident across the whole `lt` sweep, and the `g`
+    /// slice for one `jt` tile (`m` x 64 B) stays L2-resident across `lt`.
+    /// The first `i` block writes its tile, later blocks read-modify-write,
+    /// so every output element still ends up written exactly once per tile
+    /// visit (partial sums fold in fixed order: deterministic).
+    ///
+    /// Safety: the process probe must have confirmed `avx2` and `fma`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn wgrad_rows_bf16(
+        c: &mut [f32],
+        c_row_base: usize,
+        a: &[u16],
+        g: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+        l0: usize,
+        l1: usize,
+    ) {
+        const IB: usize = 128;
+        // Safety: guaranteed by the caller contract (see module docs).
+        unsafe {
+            let a_ptr = a.as_ptr();
+            let g_ptr = g.as_ptr();
+            let c_ptr = c.as_mut_ptr();
+            let span = l1 - l0;
+            let span6 = span - span % 6;
+            let n16 = n - n % 16;
+            let mut jt = 0;
+            while jt < n16 {
+                let mut lt = 0;
+                while lt < span6 {
+                    for (block, ib) in (0..m).step_by(IB).enumerate() {
+                        let i_end = (ib + IB).min(m);
+                        let mut acc = [[_mm256_setzero_ps(); 2]; 6];
+                        for i in ib..i_end {
+                            let gv0 = _mm256_loadu_ps(g_ptr.add(i * n + jt));
+                            let gv1 = _mm256_loadu_ps(g_ptr.add(i * n + jt + 8));
+                            let a_row = a_ptr.add(i * k + l0 + lt);
+                            for r in 0..6 {
+                                let av = _mm256_set1_ps(super::widen_bf16(*a_row.add(r)));
+                                acc[r][0] = _mm256_fmadd_ps(av, gv0, acc[r][0]);
+                                acc[r][1] = _mm256_fmadd_ps(av, gv1, acc[r][1]);
+                            }
+                        }
+                        for r in 0..6 {
+                            let slot0 = c_ptr.add((c_row_base + lt + r) * n + jt);
+                            let slot1 = c_ptr.add((c_row_base + lt + r) * n + jt + 8);
+                            if block == 0 {
+                                _mm256_storeu_ps(slot0, acc[r][0]);
+                                _mm256_storeu_ps(slot1, acc[r][1]);
+                            } else {
+                                _mm256_storeu_ps(
+                                    slot0,
+                                    _mm256_add_ps(_mm256_loadu_ps(slot0), acc[r][0]),
+                                );
+                                _mm256_storeu_ps(
+                                    slot1,
+                                    _mm256_add_ps(_mm256_loadu_ps(slot1), acc[r][1]),
+                                );
+                            }
+                        }
+                    }
+                    lt += 6;
+                }
+                jt += 16;
+            }
+            // Column edge for the full-tile rows.
+            for l in 0..span6 {
+                for j in n16..n {
+                    let mut sum = 0.0f32;
+                    for i in 0..m {
+                        sum += super::widen_bf16(a[i * k + l0 + l]) * g[i * n + j];
+                    }
+                    *c_ptr.add((c_row_base + l) * n + j) = sum;
+                }
+            }
+            // Row edge.
+            for r in span6..span {
+                for j in 0..n {
+                    let mut sum = 0.0f32;
+                    for i in 0..m {
+                        sum += super::widen_bf16(a[i * k + l0 + r]) * g[i * n + j];
+                    }
+                    *c_ptr.add((c_row_base + r) * n + j) = sum;
+                }
+            }
+        }
+    }
 }
 
 /// AVX-512 GEMM tier: same loop nests and tile geometry as the FMA tier but
@@ -1044,6 +1253,193 @@ mod avx512 {
             }
         }
     }
+    /// bf16-`a` twin: identical loop nest, tile geometry, and accumulation
+    /// order to the f32 kernel; the only difference is that `a` elements are
+    /// widened from bf16 (`u16` bit pattern) at load. With bf16-representable
+    /// `a` values the result is bit-identical to the f32 kernel over the same
+    /// values.
+    /// AVX-512 twin of `fma::nn_rows`: `c[i, j] = sum_l a[i, l] * b[l, j]`
+    /// with 6x32 register tiles (two zmm accumulators per row). Same loop
+    /// nest (`k-block -> 48-row block -> column tile -> row tile`), same
+    /// KB=512 k-blocking, same per-element accumulation order over `l`, and
+    /// the same scalar edge sweep - only the vector width differs.
+    ///
+    /// Safety: the process probe must have confirmed `avx512f`.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn nn_rows_bf16(
+        c: &mut [f32],
+        c_row_base: usize,
+        a: &[u16],
+        b: &[f32],
+        rows: usize,
+        k: usize,
+        n: usize,
+    ) {
+        // Safety: guaranteed by the caller contract (see module docs).
+        unsafe {
+            let a_ptr = a.as_ptr();
+            let b_ptr = b.as_ptr();
+            let c_ptr = c.as_mut_ptr();
+            let rows6 = rows - rows % 6;
+            let n32 = n - n % 32;
+            const ROW_BLOCK: usize = 48; // row tiles; multiple of 6
+            let mut kb = 0;
+            while kb < k {
+                let k_end = KB.min(k - kb);
+                let rmw = kb != 0;
+                let mut itb = 0;
+                while itb < rows6 {
+                    let ib_end = (itb + ROW_BLOCK).min(rows6);
+                    let mut jt = 0;
+                    while jt < n32 {
+                        let mut it = itb;
+                        while it < ib_end {
+                            let mut acc = [[_mm512_setzero_ps(); 2]; 6];
+                            for l in kb..kb + k_end {
+                                let bv0 = _mm512_loadu_ps(b_ptr.add(l * n + jt));
+                                let bv1 = _mm512_loadu_ps(b_ptr.add(l * n + jt + 16));
+                                for r in 0..6 {
+                                    let av = _mm512_set1_ps(super::widen_bf16(
+                                        *a_ptr.add((it + r) * k + l),
+                                    ));
+                                    acc[r][0] = _mm512_fmadd_ps(av, bv0, acc[r][0]);
+                                    acc[r][1] = _mm512_fmadd_ps(av, bv1, acc[r][1]);
+                                }
+                            }
+                            for r in 0..6 {
+                                let slot0 = c_ptr.add((c_row_base + it + r) * n + jt);
+                                let slot1 = c_ptr.add((c_row_base + it + r) * n + jt + 16);
+                                if rmw {
+                                    _mm512_storeu_ps(
+                                        slot0,
+                                        _mm512_add_ps(_mm512_loadu_ps(slot0), acc[r][0]),
+                                    );
+                                    _mm512_storeu_ps(
+                                        slot1,
+                                        _mm512_add_ps(_mm512_loadu_ps(slot1), acc[r][1]),
+                                    );
+                                } else {
+                                    _mm512_storeu_ps(slot0, acc[r][0]);
+                                    _mm512_storeu_ps(slot1, acc[r][1]);
+                                }
+                            }
+                            it += 6;
+                        }
+                        jt += 32;
+                    }
+                    itb += ROW_BLOCK;
+                }
+                // Edge region: everything the full tiles did not cover.
+                for i in 0..rows {
+                    let j_start = if i >= rows6 { 0 } else { n32 };
+                    for j in j_start..n {
+                        let slot = (c_row_base + i) * n + j;
+                        let mut sum = if rmw { c[slot] } else { 0.0 };
+                        for l in kb..kb + k_end {
+                            sum += super::widen_bf16(a[i * k + l]) * b[l * n + j];
+                        }
+                        c[slot] = sum;
+                    }
+                }
+                kb += k_end;
+            }
+        }
+    }
+
+    /// bf16-`a` twin: identical loop nest, tile geometry, and accumulation
+    /// order to the f32 kernel; the only difference is that `a` elements are
+    /// widened from bf16 (`u16` bit pattern) at load. With bf16-representable
+    /// `a` values the result is bit-identical to the f32 kernel over the same
+    /// values.
+    /// AVX-512 twin of `fma::wgrad_rows`: 6x2 tiles of 16-lane accumulators
+    /// over the outer-product form, first `i` block writes, later blocks
+    /// read-modify-write - same fixed partial-sum fold order as the AVX2
+    /// tier.
+    ///
+    /// Safety: the process probe must have confirmed `avx512f`.
+    #[target_feature(enable = "avx512f")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn wgrad_rows_bf16(
+        c: &mut [f32],
+        c_row_base: usize,
+        a: &[u16],
+        g: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+        l0: usize,
+        l1: usize,
+    ) {
+        const IB: usize = 128;
+        // Safety: guaranteed by the caller contract (see module docs).
+        unsafe {
+            let a_ptr = a.as_ptr();
+            let g_ptr = g.as_ptr();
+            let c_ptr = c.as_mut_ptr();
+            let span = l1 - l0;
+            let span6 = span - span % 6;
+            let n32 = n - n % 32;
+            let mut jt = 0;
+            while jt < n32 {
+                let mut lt = 0;
+                while lt < span6 {
+                    for (block, ib) in (0..m).step_by(IB).enumerate() {
+                        let i_end = (ib + IB).min(m);
+                        let mut acc = [[_mm512_setzero_ps(); 2]; 6];
+                        for i in ib..i_end {
+                            let gv0 = _mm512_loadu_ps(g_ptr.add(i * n + jt));
+                            let gv1 = _mm512_loadu_ps(g_ptr.add(i * n + jt + 16));
+                            let a_row = a_ptr.add(i * k + l0 + lt);
+                            for r in 0..6 {
+                                let av = _mm512_set1_ps(super::widen_bf16(*a_row.add(r)));
+                                acc[r][0] = _mm512_fmadd_ps(av, gv0, acc[r][0]);
+                                acc[r][1] = _mm512_fmadd_ps(av, gv1, acc[r][1]);
+                            }
+                        }
+                        for r in 0..6 {
+                            let slot0 = c_ptr.add((c_row_base + lt + r) * n + jt);
+                            let slot1 = c_ptr.add((c_row_base + lt + r) * n + jt + 16);
+                            if block == 0 {
+                                _mm512_storeu_ps(slot0, acc[r][0]);
+                                _mm512_storeu_ps(slot1, acc[r][1]);
+                            } else {
+                                _mm512_storeu_ps(
+                                    slot0,
+                                    _mm512_add_ps(_mm512_loadu_ps(slot0), acc[r][0]),
+                                );
+                                _mm512_storeu_ps(
+                                    slot1,
+                                    _mm512_add_ps(_mm512_loadu_ps(slot1), acc[r][1]),
+                                );
+                            }
+                        }
+                    }
+                    lt += 6;
+                }
+                jt += 32;
+            }
+            // Column edge for the full-tile rows.
+            for l in 0..span6 {
+                for j in n32..n {
+                    let mut sum = 0.0f32;
+                    for i in 0..m {
+                        sum += super::widen_bf16(a[i * k + l0 + l]) * g[i * n + j];
+                    }
+                    *c_ptr.add((c_row_base + l) * n + j) = sum;
+                }
+            }
+            // Row edge.
+            for r in span6..span {
+                for j in 0..n {
+                    let mut sum = 0.0f32;
+                    for i in 0..m {
+                        sum += super::widen_bf16(a[i * k + l0 + r]) * g[i * n + j];
+                    }
+                    *c_ptr.add((c_row_base + r) * n + j) = sum;
+                }
+            }
+        }
+    }
 }
 
 /// FMA fast path for `batched_nn_rows`. Returns `false` when the tier is off,
@@ -1097,6 +1493,180 @@ pub(super) fn batched_nn(
                         seg_end - r,
                         k,
                         n,
+                    );
+                }
+            }
+            r = seg_end;
+        }
+    });
+    true
+}
+
+/// bf16-`a` twin of [`batched_nn`]: `a` holds bf16 bit patterns (`u16`),
+/// widened at load inside the kernels. Same tier gates, same partitioning,
+/// same accumulation order. Returns `false` when the FMA tier is off, in
+/// which case the caller runs its scalar path (widening inline).
+pub(super) fn batched_nn_bf16(
+    out: &mut [f32],
+    a: &[u16],
+    b: &[f32],
+    batches: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> bool {
+    if !fma_enabled() {
+        return false;
+    }
+    let rows = batches * m;
+    if rows == 0 || n == 0 || k == 0 || batches == 0 || m == 0 {
+        out.fill(0.0);
+        return true;
+    }
+    let min_rows = min_rows_for(k * n);
+    let use_512 = avx512_enabled();
+    for_each_chunk_mut(out, min_rows * n, |start, chunk| {
+        let first_row = start / n;
+        let end = first_row + chunk.len() / n;
+        let mut r = first_row;
+        while r < end {
+            let o = r / m;
+            let seg_end = ((o + 1) * m).min(end);
+            let i0 = r - o * m;
+            // Safety: `fma_enabled()` probed `avx2` and `fma`; when
+            // `use_512`, `avx512_enabled()` additionally probed `avx512f`.
+            unsafe {
+                if use_512 {
+                    avx512::nn_rows_bf16(
+                        chunk,
+                        r - first_row,
+                        &a[(o * m + i0) * k..],
+                        &b[o * k * n..],
+                        seg_end - r,
+                        k,
+                        n,
+                    );
+                } else {
+                    fma::nn_rows_bf16(
+                        chunk,
+                        r - first_row,
+                        &a[(o * m + i0) * k..],
+                        &b[o * k * n..],
+                        seg_end - r,
+                        k,
+                        n,
+                    );
+                }
+            }
+            r = seg_end;
+        }
+    });
+    true
+}
+
+/// Batched u16 transpose (bf16 bit patterns), same partitioning scheme as
+/// `transpose_f32_batched` but with scalar inner copies: the transpose is a
+/// one-pass streaming op and the bf16 elements are half the bytes, so the
+/// simple copy loop is bandwidth-bound and needs no SIMD to keep up.
+fn transpose_u16_batched(out: &mut [u16], src: &[u16], batches: usize, m: usize, k: usize) {
+    if batches == 0 || m == 0 || k == 0 {
+        return;
+    }
+    let src_ptr = SendPtr(src.as_ptr().cast_mut());
+    let out_ptr = SendPtr(out.as_mut_ptr());
+    let i_blocks = m.div_ceil(8);
+    let total_blocks = batches * i_blocks;
+    let threads = parallel_threads().max(1);
+    let per_task = total_blocks.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for task_start in (0..total_blocks).step_by(per_task) {
+            let task_end = (task_start + per_task).min(total_blocks);
+            let (out_ptr, src_ptr) = (out_ptr, src_ptr);
+            scope.spawn(move || {
+                // Safety: task writes exactly the out columns
+                // `[8*ib, 8*ib+8)` of every row of its own batch -
+                // element-wise disjoint from every other task; `src` is
+                // read-only.
+                unsafe {
+                    for block in task_start..task_end {
+                        let o = block / i_blocks;
+                        let ib = block % i_blocks;
+                        let i0 = ib * 8;
+                        let i1 = (i0 + 8).min(m);
+                        for i in i0..i1 {
+                            for j in 0..k {
+                                *out_ptr.get().add(o * k * m + j * m + i) =
+                                    *src_ptr.get().add(o * m * k + i * k + j);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// bf16-`a` twin of [`batched_wgrad`]: `a` holds bf16 bit patterns, widened
+/// at load. The tall-`m` path transposes the u16 buffer (half the bytes of
+/// the f32 transpose) and reuses [`batched_nn_bf16`].
+pub(super) fn batched_wgrad_bf16(
+    out: &mut [f32],
+    a: &[u16],
+    g: &[f32],
+    batches: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> bool {
+    if !fma_enabled() {
+        return false;
+    }
+    let rows = batches * k;
+    if rows == 0 || n == 0 || m == 0 || batches == 0 || k == 0 {
+        out.fill(0.0);
+        return true;
+    }
+    if m >= 128 {
+        let mut at = vec![0u16; batches * m * k];
+        transpose_u16_batched(&mut at, a, batches, m, k);
+        return batched_nn_bf16(out, &at, g, batches, k, m, n);
+    }
+    let min_rows = min_rows_for(m * n);
+    let use_512 = avx512_enabled();
+    for_each_chunk_mut(out, min_rows * n, |start, chunk| {
+        let first_row = start / n;
+        let end = first_row + chunk.len() / n;
+        let mut r = first_row;
+        while r < end {
+            let o = r / k;
+            let seg_end = ((o + 1) * k).min(end);
+            let l0 = r - o * k;
+            // Safety: `fma_enabled()` probed `avx2` and `fma`; when
+            // `use_512`, `avx512_enabled()` additionally probed `avx512f`.
+            unsafe {
+                if use_512 {
+                    avx512::wgrad_rows_bf16(
+                        chunk,
+                        r - first_row,
+                        &a[o * m * k..],
+                        &g[o * m * n..],
+                        m,
+                        k,
+                        n,
+                        l0,
+                        seg_end - o * k,
+                    );
+                } else {
+                    fma::wgrad_rows_bf16(
+                        chunk,
+                        r - first_row,
+                        &a[o * m * k..],
+                        &g[o * m * n..],
+                        m,
+                        k,
+                        n,
+                        l0,
+                        seg_end - o * k,
                     );
                 }
             }
@@ -1325,6 +1895,115 @@ pub(super) fn batched_wgrad(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Scalar reference for the bf16 nn shape: widened `a` times f32 `b`,
+    /// accumulating in plain f32 (different order than the kernels, so the
+    /// comparison uses a tolerance; for bf16-representable `a` drawn from the
+    /// same widen(quantize(x)) pipeline the kernels must match within the
+    /// accumulated FMA tolerance).
+    #[test]
+    fn bf16_nn_matches_scalar_reference() {
+        if !fma_enabled() {
+            return;
+        }
+        let mut state = 7u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32 - 0.5
+        };
+        for (rows, k, n) in [
+            (13usize, 17usize, 9usize),
+            (6, 32, 16),
+            (18, 64, 33),
+            (7, 5, 3),
+        ] {
+            let a_f32: Vec<f32> = (0..rows * k).map(|_| next()).collect();
+            let a: Vec<u16> = a_f32.iter().map(|&v| bf16_quantize_u16(v)).collect();
+            let b: Vec<f32> = (0..k * n).map(|_| next()).collect();
+            let mut out = vec![0.0f32; rows * n];
+            // Safety: fma_enabled() probed avx2+fma; avx512_enabled() probed avx512f when true.
+            unsafe {
+                if avx512_enabled() {
+                    avx512::nn_rows_bf16(&mut out, 0, &a, &b, rows, k, n);
+                } else {
+                    fma::nn_rows_bf16(&mut out, 0, &a, &b, rows, k, n);
+                }
+            }
+            let mut reference = vec![0.0f32; rows * n];
+            for i in 0..rows {
+                for j in 0..n {
+                    let mut sum = 0.0f32;
+                    for l in 0..k {
+                        sum += widen_bf16(a[i * k + l]) * b[l * n + j];
+                    }
+                    reference[i * n + j] = sum;
+                }
+            }
+            let worst = out
+                .iter()
+                .zip(&reference)
+                .map(|(x, r)| (x - r).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                worst <= 1e-4 * (k as f32) + 1e-5,
+                "rows={rows} k={k} n={n} worst={worst}"
+            );
+        }
+    }
+
+    /// bf16 wgrad shape vs the scalar reference, both tiers reachable.
+    #[test]
+    fn bf16_wgrad_matches_scalar_reference() {
+        if !fma_enabled() {
+            return;
+        }
+        let mut state = 11u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32 - 0.5
+        };
+        // m < 128 exercises the wgrad kernel directly; m >= 128 exercises the
+        // transpose + nn path inside batched_wgrad_bf16.
+        for (m, k, n) in [(5usize, 7usize, 6usize), (130, 8, 16)] {
+            let a_f32: Vec<f32> = (0..m * k).map(|_| next()).collect();
+            let a: Vec<u16> = a_f32.iter().map(|&v| bf16_quantize_u16(v)).collect();
+            let g: Vec<f32> = (0..m * n).map(|_| next()).collect();
+            let mut out = vec![0.0f32; k * n];
+            let ok = batched_wgrad_bf16(&mut out, &a, &g, 1, m, k, n);
+            assert!(ok);
+            let mut reference = vec![0.0f32; k * n];
+            for l in 0..k {
+                for j in 0..n {
+                    let mut sum = 0.0f32;
+                    for i in 0..m {
+                        sum += widen_bf16(a[i * k + l]) * g[i * n + j];
+                    }
+                    reference[l * n + j] = sum;
+                }
+            }
+            let worst = out
+                .iter()
+                .zip(&reference)
+                .map(|(x, r)| (x - r).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                worst <= 1e-4 * (m as f32) + 1e-5,
+                "m={m} k={k} n={n} worst={worst}"
+            );
+        }
+    }
+
+    /// f32->bf16 bit pattern helper mirroring graph.rs's quantize (kept local
+    /// so the gemm tests do not depend on graph internals).
+    fn bf16_quantize_u16(value: f32) -> u16 {
+        let bits = value.to_bits();
+        let bias = 0x7fff_u32 + ((bits >> 16) & 1);
+        (((bits.wrapping_add(bias)) & 0xffff_0000) >> 16) as u16
+    }
 
     #[cfg(target_arch = "x86_64")]
     #[test]

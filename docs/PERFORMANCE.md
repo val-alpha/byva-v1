@@ -745,3 +745,39 @@ so the candidate is closed with data.
   pretraining run (#6, 16k steps) are postponed with the user's Colab
   budget; no quality claims are extended beyond the recorded parity and
   held-out results.
+
+## Trainer probe: bf16 probs A/B (D-0022 Path P) — NON-WIN, Path P closed (2026-12-04)
+
+Experiment executed per `docs/BF16_PROBS_PROPOSAL.md` with the decision rule
+agreed before running (D-0008). Harness: `training/bench_bf16_ab.py` (new) —
+same Rust trainer, same synthetic bilingual shards, same seed, arms interleaved
+(A B A B ...), 5 pairs x 40 steps, TINY-parity bench protocol (d256/4L/8h,
+ffn 1024, vocab 32768, seq 128, token-budget 1024, Xeon 6985P-C, 5 cores).
+Arm B stores the tied-CE probability cache as bf16 (`BYVA_TRAIN_BF16_PROBS=1`,
+default OFF) with f32 accumulation and inline widening inside the GEMM kernels;
+the row statistics (loss) are re-derived from the rounded values so loss and
+gradients share one probability definition.
+
+| Arm | p50 s/step | p95 s/step | final losses (5 runs) |
+|---|---|---|---|
+| A f32 | 0.8266 | 0.9591 | 3.6071 (identical x5) |
+| B bf16 | 0.8855 | 1.0260 | 3.6030 (identical x5) |
+
+- **Speed: arm B is 7.1% SLOWER p50 (ratio 1.071) and loses in 5/5 interleaved
+  pairs** — consistent direction, far outside pair-to-pair spread, so this is
+  not machine noise.
+- Parity (paired, full precision, 11,571,712 params): worst max-abs loss diff
+  **4.03e-03** (within the 5e-03 loss gate), worst max-abs final weight diff
+  **4.15e-03** (EXCEEDS the 1e-03 weight gate — recorded per protocol, never
+  silently accepted). Both arms are internally deterministic (bit-identical
+  across reruns).
+- **Interpretation (consistent with the Slice-11 roofline finding)**: the
+  blocked CE-backward kernels are compute-bound and absorb probs re-reads in
+  cache, so halving the probs bytes saves almost nothing, while the extra
+  full-sweep round-to-bf16 + re-derived sum over the 128 MB probs adds real,
+  always-on cost. Shrinking the probs cache does not pay on this class of
+  kernels.
+- **Decision (rule branch 3)**: Path P (low-precision probs cache) is closed as
+  a non-win; the flag stays in the code default-OFF so the measurement remains
+  reproducible. **Path F (fused tied-CE, an architecture change) remains the
+  only remaining route toward K6.**
