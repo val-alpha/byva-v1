@@ -136,10 +136,57 @@ block (~25 ms) and TB3 halves the CE intercept, the full step moves
 PyTorch) remains FAIL** until the CE bucket is closed; that is the
 correct next front, not the block alone.
 
+## TB3 decomposition record (2026-12-04, same day follow-up)
+
+Per the preregistered TB3 step 1, the production `cross_entropy_tied` path
+was timed standalone (fresh graph per rep, median of 25 reps, leaf
+allocation outside the timed region), with the GEMM backend toggled via
+the adopted `BYVA_TRAIN_GEMM_BACKEND` flag (both runs in clean throttle
+windows, delta 9 ms):
+
+| Phase (n=1024, d=256, vocab=32768) | legacy GEMM | faer GEMM |
+|---|---:|---:|
+| CE forward (logits GEMM + softmax sweep + stats) | 132.3 ms | 117.9 ms |
+| CE backward (ghidden GEMM + scale/shift + h_scaled + gtable GEMM + target scatter) | 183.2 ms | 108.0 ms |
+| **Tied-CE total** | **315.5 ms** | **225.9 ms** |
+
+Subtracting the in-graph GEMM times isolates the non-GEMM work post-faer:
+
+- **Forward softmax statistics sweep: ~75–90 ms/step** — the largest
+  non-GEMM item (max scan pass, then exp+sum pass over the 128 MB
+  probability cache; 33.5M exp evaluations).
+- Backward glue (scale/shift + h_scaled + scatter): ~12 ms — minor.
+- Embedding gather + scatter: ~5–13 ms — minor.
+
+Source inspection (`softmax_avx2::softmax_row`): the sweep is already
+fully vectorized (AVX2 max scan, Cody-Waite degree-5 `exp8`, f64
+lane-tree sum), so the headroom is structural, not missing SIMD: the
+two-pass structure (max scan, then exp+sum) reads the 128 MB cache
+twice, and the per-element f64 widening adds fixed cost. PyTorch's
+softmax+loss on the same element count measures ~21 ms (recorded in a
+heavily-throttled window — the clean-window number is likely faster
+still; caveat recorded, direction favors torch), i.e. ~3.5–4x faster
+than our sweep on identical exp count.
+
+**Revised TB3 definition (preregistered before implementation):**
+fuse max+exp+sum into a single pass over the cache (online max-rescale,
+fixed-width lane partials, deterministic per-row order preserved), plus
+a reviewed sum strategy. Expected recovery: ~50–60 ms/step (~8–10% of
+the faer step) — **borderline against the 10% gate alone**.
+
+**Preregistered bundle option:** TB1 (ffn_out backward fix, ~30–40 ms)
++ TB2 (faer for block dense GEMMs, ~20–30 ms) + revised TB3 (~50–60 ms)
+as ONE A/B on one branch, decision rule unchanged (>=10% full-step p50
++ parity 5e-3/1e-3). Combined expected recovery ~100–130 ms/step
+(~16–21% of the faer step) — the bundle is the honest way to clear the
+gate; individual paths remain closable if the bundle wins but a member
+measurably regresses parity or speed.
+
 ## Artifacts (sandbox /tmp, values recorded above survive)
 
 - `/tmp/block_audit/` — bench crate (`src/main.rs`), results
   (`result_stage0a.txt`, `result_stage0a_run2.txt`, `result_run3.txt`,
-  `result_run4.txt`, `result_components_run2.txt`),
-  `profile_torch_block.py`, `profile_torch_out.txt`, `anchor.ckpt`,
-  shards.
+  `result_run4.txt`, `result_components_run2.txt`, `result_ce_legacy.txt`,
+  `result_ce_faer.txt`), `profile_torch_block.py`,
+  `profile_torch_out.txt`, `profile_torch_ce.py`,
+  `profile_torch_ce_out.txt`, `anchor.ckpt`, shards.

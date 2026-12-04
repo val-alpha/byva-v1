@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (14-16 ms vs 5-6 ms symmetric twin, ~8x torch), and preregistered
   optimization paths TB1-TB5 with fixed decision rules.
   See `docs/TRANSFORMER_BLOCK_AUDIT.md` and the PERFORMANCE.md section.
+- TB3 decomposition addendum (same day): production tied-CE timed with
+  the GEMM backend toggled (legacy 315.5 vs faer 225.9 ms fwd+bwd);
+  post-faer non-GEMM is dominated by the forward softmax statistics
+  sweep (~75-90 ms; already fully AVX2, structural headroom only);
+  revised TB3 (fused single-pass max+exp+sum, ~50-60 ms/step expected)
+  and a preregistered TB1+TB2+TB3 bundle option (~16-21% combined).
 - Opt-in pure-Rust GEMM backend for the trainer (`faer` 0.24, MIT OR
   Apache-2.0, D-0022-safe): compile-time feature `faer-gemm` (pass-through
   on byva-trainer/byva-cli) + runtime flag `BYVA_TRAIN_GEMM_BACKEND=faer`

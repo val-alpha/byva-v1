@@ -952,3 +952,16 @@ record and preregistered paths TB1-TB5:
 - Even at full torch parity on the block, K6 (>=2x) requires closing the
   tied-CE non-GEMM bucket (~200-220 ms post-faer) — that is the next
   front; the block alone is ~15-45 ms of gap after faer.
+
+### TB3 decomposition addendum (same day, 2026-12-04)
+
+Production `cross_entropy_tied` timed standalone with the GEMM backend
+toggled: legacy 315.5 ms vs faer 225.9 ms per CE fwd+bwd. Post-faer
+non-GEMM = forward softmax statistics sweep ~75-90 ms (largest item;
+`softmax_row` already fully AVX2 - headroom is structural: two passes
+over the 128 MB cache + f64 widening; torch does the same exp count
+~3.5-4x faster) + backward glue ~12 ms. Revised TB3: fused single-pass
+max+exp+sum, expected ~50-60 ms/step (~8-10% alone, borderline vs the
+10% gate). Preregistered bundle option: TB1+TB2+TB3 as one A/B
+(~100-130 ms/step, ~16-21%) to clear the gate honestly. Full record:
+`docs/TRANSFORMER_BLOCK_AUDIT.md`.
