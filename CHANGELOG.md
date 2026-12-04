@@ -1,0 +1,77 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-04
+
+First tagged release of **byva-v1**: a from-scratch, bilingual (Indonesian +
+English) small language model with a 100% Rust production stack — tokenizer,
+training, inference runtime, and checkpoint tooling, with no Python/PyTorch
+dependency on the production path (D-0022). Every number below is a measured
+record (`docs/PERFORMANCE.md`, `docs/PHASE*_REPORT.md`); known failures are
+recorded as failures, not claims (D-0008).
+
+### Added
+
+- **Tokenizer** (`byva-tokenizer`): deterministic exact byte-level BPE,
+  vocabulary 32,768 (D-0017/D-0018); streaming Rust trainer for large corpora
+  (D-0021, ~1.9 GB peak RSS on a ~98 MB corpus where the reference Python
+  trainer OOMs); production artifact committed with a training manifest
+  (5.01 bytes/token on its own corpus).
+- **Training method `ne2410`** (D-0022, user-named): pure-Rust trainer built on
+  `byva-tensor`, `byva-autodiff`, `byva-data`, `byva-trainer` — compiled static
+  step program, fused tied-logit-free cross-entropy (logits never
+  materialized), constant-FLOPs token-budget batching, AdamW default with
+  decoupled weight decay and global-norm clipping; deterministic resume
+  (`byva-train-rust-checkpoint-v1`).
+- **SignTrust optimizer** (D-0022): BYVA's own sign-based optimizer with
+  per-layer trust ratio, selectable via `--optimizer signtrust`. Its recorded
+  gate FAILED at TINY (honest record); it stays a non-default flag pending
+  re-evaluation at larger batch sizes.
+- **Inference runtime** (`byva-runtime`): greedy decode with preallocated KV
+  cache and no per-token allocation; int8 weight quantization; tiered SIMD
+  backends (scalar / AVX2+FMA / AVX-512) behind runtime feature detection with
+  a mandatory scalar fallback. Measured TINY fp32 greedy decode: 175 tok/s
+  single-thread vs the PyTorch eager proxy's 26.6 tok/s (6.6x).
+- **`byva-weights-v1`** container format (D-0024): little-endian, versioned
+  header, canonical tensor order, checked parsing with a full typed error
+  taxonomy; `byva-convert` parses `torch.save` v2 checkpoints directly
+  (zip + pickle), no Python converter required.
+- **`byva-cli`**: `train`, `convert`, `generate` (chat/tool-loop protocol with
+  special-token schema: system/user/assistant/tool/think/call/result), SFT
+  from BYVA-owned JSONL datasets (`--sft-data`).
+- **Data pipeline** (`byva-data`): JSONL streaming, NFC normalization, dedup,
+  SHA-256 shard manifests, resumable shard building.
+- **BYVA-owned dataset generators** (stdlib-only, deterministic, no external
+  data): pretraining corpus fetcher, tools-v3 SFT dataset, chat-v1 SFT dataset
+  (byte-identical output across machines, verified).
+- **Trainer SIMD campaign** (11 recorded slices, `docs/PERFORMANCE.md`):
+  AVX2+FMA GEMM tier, AVX-512 16-lane tier, packed-panel CE kernels, parallel
+  AdamW, zero-copy grad accumulation. Trainer step time 2.707 -> ~0.786 s/step
+  (TINY protocol) with an end-to-end numerical parity gate vs PyTorch PASSING
+  at 8.9e-07 (loss) / 4.2e-05 (weights); GEMM kernels measured at
+  350-465 GFLOP/s, at the AVX-512 FMA roofline.
+- **Decision governance**: 30 recorded decisions (D-0001..D-0030) with
+  revisions, including MSRV 1.89 (D-0004 amendment) and dual MIT/Apache-2.0
+  licensing (D-0009/D-0023).
+- **Fuzzing**: cargo-fuzz targets and a proptest gradcheck for the autodiff
+  engine.
+
+### Known limitations (honest record)
+
+- **CPU trainer throughput gate K6 FAILS** (`>= 2x PyTorch`): currently
+  ~0.37x PyTorch on the same machine. Per-kernel GEMM efficiency is at
+  parity with oneDNN (~97-100%); the remaining gap is concentrated in the
+  non-fused tied-CE design (128 MB cached probabilities) and is documented
+  as closed for register-tile restructuring (eleventh slice).
+- Tool-call / identity behavior does not yet emerge at tested training scale
+  (gate8 2/8 vacuous, effectively 0/8) — recorded, not claimed otherwise.
+- GPU backend (wgpu/cudarc) is provisional per D-0005: compiled-in and
+  runtime-detected only; no recorded validated GPU run yet.
+- gtable tall-m results depend on thread count (bit-stable per thread count;
+  documented, open future work).
+
+[0.1.0]: https://github.com/val-alpha/byva-v1/releases/tag/v0.1.0
