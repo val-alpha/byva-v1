@@ -8,12 +8,20 @@ edition = "2021"
 
 [dependencies]
 libfuzzer-sys = "0.4"
+byva-convert = { path = "../crates/convert" }
 byva-format = { path = "../crates/format" }
 byva-tokenizer = { path = "../crates/tokenizer" }
 
 [[bin]]
 name = "parser_tokens"
 path = "fuzz_targets/parser_tokens.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pickle_parse"
+path = "fuzz_targets/pickle_parse.rs"
 test = false
 doc = false
 bench = false

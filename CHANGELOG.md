@@ -57,8 +57,9 @@ recorded as failures, not claims (D-0008).
 - **Decision governance**: 30 recorded decisions (D-0001..D-0030) with
   revisions, including MSRV 1.89 (D-0004 amendment) and dual MIT/Apache-2.0
   licensing (D-0009/D-0023).
-- **Fuzzing**: cargo-fuzz targets and a proptest gradcheck for the autodiff
-  engine.
+- **Fuzzing**: cargo-fuzz targets (including the `byva-convert` torch.save
+  pickle parser) and a proptest gradcheck for the autodiff engine, plus a
+  deterministic adversarial battery for the untrusted-input parsers.
 
 ### Known limitations (honest record)
 

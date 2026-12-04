@@ -251,7 +251,7 @@ impl<'a> Machine<'a> {
                     return Ok(result);
                 }
                 0x80 => {
-                    self.read_u8();
+                    self.read_u8()?;
                 }
                 0x7D => self.push(Value::Dict(Vec::new()))?,
                 0x5D => self.push(Value::List(Vec::new()))?,
@@ -275,56 +275,56 @@ impl<'a> Machine<'a> {
                 }
                 0x58 | 0x8C => {
                     let len = if opcode == 0x58 {
-                        u64::from(self.read_u32())
+                        u64::from(self.read_u32()?)
                     } else {
-                        u64::from(self.read_u8())
+                        u64::from(self.read_u8()?)
                     };
                     let text = self.read_str(len)?;
                     self.push(Value::Str(text))?;
                 }
                 0x71 => {
-                    let index = u64::from(self.read_u8());
+                    let index = u64::from(self.read_u8()?);
                     self.memoize(index)?;
                 }
                 0x72 => {
-                    let index = u64::from(self.read_u32());
+                    let index = u64::from(self.read_u32()?);
                     self.memoize(index)?;
                 }
                 0x94 => self.memoize(self.memo.len() as u64)?,
                 0x68 => {
-                    let index = u64::from(self.read_u8());
+                    let index = u64::from(self.read_u8()?);
                     let value = self.memo_get(index)?;
                     self.push(value)?;
                 }
                 0x6A => {
-                    let index = u64::from(self.read_u32());
+                    let index = u64::from(self.read_u32()?);
                     let value = self.memo_get(index)?;
                     self.push(value)?;
                 }
                 0x4B => {
-                    let value = self.read_u8();
+                    let value = self.read_u8()?;
                     self.push(Value::Int(i128::from(value)))?;
                 }
                 0x4D => {
-                    let value = self.read_u16();
+                    let value = self.read_u16()?;
                     self.push(Value::Int(i128::from(value)))?;
                 }
                 0x4A => {
-                    let value = self.read_i32();
+                    let value = self.read_i32()?;
                     self.push(Value::Int(i128::from(value)))?;
                 }
                 0x8A => {
-                    let len = u64::from(self.read_u8());
+                    let len = u64::from(self.read_u8()?);
                     let value = self.read_long(len)?;
                     self.push(Value::Int(value))?;
                 }
                 0x8B => {
-                    let len = u64::from(self.read_u32());
+                    let len = u64::from(self.read_u32()?);
                     let value = self.read_long(len)?;
                     self.push(Value::Int(value))?;
                 }
                 0x47 => {
-                    let value = self.read_f64();
+                    let value = self.read_f64()?;
                     self.push(Value::Float(value))?;
                 }
                 0x88 => self.push(Value::Bool(true))?,
@@ -678,36 +678,41 @@ impl<'a> Machine<'a> {
         self.bytes.get(self.position).copied()
     }
 
-    fn read_u8(&mut self) -> u8 {
-        let value = self.bytes[self.position];
+    fn read_u8(&mut self) -> Result<u8, ConvertError> {
+        let value = self
+            .bytes
+            .get(self.position)
+            .copied()
+            .ok_or_else(|| self.error("unexpected end of stream"))?;
         self.position += 1;
-        value
+        Ok(value)
     }
 
-    fn read_u16(&mut self) -> u16 {
-        let low = self.read_u8();
-        let high = self.read_u8();
-        u16::from_le_bytes([low, high])
+    fn read_u16(&mut self) -> Result<u16, ConvertError> {
+        let low = self.read_u8()?;
+        let high = self.read_u8()?;
+        Ok(u16::from_le_bytes([low, high]))
     }
 
-    fn read_u32(&mut self) -> u32 {
+    fn read_u32(&mut self) -> Result<u32, ConvertError> {
         let mut chunk = [0u8; 4];
         for slot in &mut chunk {
-            *slot = self.read_u8();
+            *slot = self.read_u8()?;
         }
-        u32::from_le_bytes(chunk)
+        Ok(u32::from_le_bytes(chunk))
     }
 
-    fn read_i32(&mut self) -> i32 {
-        i32::from_le_bytes(self.read_u32().to_le_bytes())
+    fn read_i32(&mut self) -> Result<i32, ConvertError> {
+        let raw = self.read_u32()?;
+        Ok(i32::from_le_bytes(raw.to_le_bytes()))
     }
 
-    fn read_f64(&mut self) -> f64 {
+    fn read_f64(&mut self) -> Result<f64, ConvertError> {
         let mut chunk = [0u8; 8];
         for slot in &mut chunk {
-            *slot = self.read_u8();
+            *slot = self.read_u8()?;
         }
-        f64::from_le_bytes(chunk)
+        Ok(f64::from_le_bytes(chunk))
     }
 
     fn read_long(&mut self, len: u64) -> Result<i128, ConvertError> {
@@ -719,7 +724,7 @@ impl<'a> Machine<'a> {
         }
         let mut chunk = [0u8; 16];
         for slot in chunk.iter_mut().take(len) {
-            *slot = self.read_u8();
+            *slot = self.read_u8()?;
         }
         if len > 0 && chunk[len - 1] & 0x80 != 0 {
             for slot in chunk.iter_mut().skip(len) {

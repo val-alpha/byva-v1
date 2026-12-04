@@ -45,11 +45,22 @@ inputs the tool is asked to open.
 - Deserialization limits: shapes and element counts are validated against
   the actual buffer length before any allocation or cast.
 - `cargo fuzz` targets (CI-checked for compilation) cover the
-  `byva-format` container parser (`parser_tokens`, `stream_parser`) and a
-  tokenizer round-trip. **Known gap, honestly recorded**: the
-  `byva-convert` `torch.save` pickle subset parser is NOT yet
-  fuzz-covered — treat it as the least-audited parser until a fuzz target
-  exists.
+  `byva-format` container parser (`parser_tokens`, `stream_parser`), a
+  tokenizer round-trip, and the `byva-convert` `torch.save` pickle subset
+  parser plus zip reader (`pickle_parse` — the primary untrusted-input
+  surface, since checkpoints are attacker-controlled files).
+- A deterministic adversarial battery (`crates/convert/tests/adversarial_parse.rs`)
+  runs in the ordinary `cargo test` gate on stable: truncated length
+  prefixes, invalid UTF-8, unsupported opcodes, out-of-range memo indices,
+  hostile zip headers, and 50k-deep nested containers. During its
+  introduction it caught a real bounds bug (`read_u8` indexing past the
+  end of a truncated stream) which is fixed; the battery now pins the
+  corrected behavior.
+- **Known limitation, honestly recorded**: full libFuzzer execution
+  (corpus-based mutation runs) has not been executed locally — the
+  fuzz targets are compile-checked in CI and complemented by the
+  deterministic battery above, but no nightly-toolchain fuzzing session
+  has been run yet.
 - `cargo clippy -- -D warnings` denies suspicious patterns CI-wide.
 
 If you find a path where hostile input can cause a panic, OOM, or memory
