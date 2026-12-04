@@ -929,3 +929,39 @@ not mention it; a minimal reproduction lives in the byva brain notes.
 Harness: `training/bench_gemm_backend_ab.py` (interleaved arms, paired
 checkpoint diff, preregistered gates; result JSON recorded in the byva
 brain and `/tmp/byva_gemm_backend_ab/gemm_backend_ab_result.json`).
+
+## Trainer audit: corrected step decomposition + transformer block vs PyTorch (2026-12-04)
+
+Measurement-only audit (slope method on the production graph at L=1/2/4,
+paired component micro-benches, e2e anchor 751 ms/step legacy). Full
+record and preregistered paths TB1-TB5:
+`docs/TRANSFORMER_BLOCK_AUDIT.md`.
+
+- **Correction (D-0008):** the earlier "~550 ms transformer block"
+  residual was a subtraction artifact; it contained the tied-CE non-GEMM
+  work, embedding, loader, and misc. Corrected buckets (TINY, legacy
+  backend): embed+tied-CE intercept ~340-360 ms; 4x block ~70-100 ms
+  (torch equivalent 56.5 ms); AdamW 7.6 ms (we win ~4x); loader/misc
+  ~80 ms. Consistency: 751 - 140 (faer saving) ~ 611 ~ 616.8 measured
+  by the faer A/B.
+- **Robust anomaly found:** ffn_out backward (1024x256x1024) at
+  14.4-16.2 ms vs 5.4-6.3 ms for its symmetric twin ffn_in backward
+  (same FLOPs), ~8x torch (1.8-2.0 ms). Suspected root cause in source:
+  `batched_wgrad` m>=128 materialize-transpose path (same shape family
+  as the gtable deficit). Decomposition preregistered as step 1 of TB1.
+- Even at full torch parity on the block, K6 (>=2x) requires closing the
+  tied-CE non-GEMM bucket (~200-220 ms post-faer) — that is the next
+  front; the block alone is ~15-45 ms of gap after faer.
+
+### TB3 decomposition addendum (same day, 2026-12-04)
+
+Production `cross_entropy_tied` timed standalone with the GEMM backend
+toggled: legacy 315.5 ms vs faer 225.9 ms per CE fwd+bwd. Post-faer
+non-GEMM = forward softmax statistics sweep ~75-90 ms (largest item;
+`softmax_row` already fully AVX2 - headroom is structural: two passes
+over the 128 MB cache + f64 widening; torch does the same exp count
+~3.5-4x faster) + backward glue ~12 ms. Revised TB3: fused single-pass
+max+exp+sum, expected ~50-60 ms/step (~8-10% alone, borderline vs the
+10% gate). Preregistered bundle option: TB1+TB2+TB3 as one A/B
+(~100-130 ms/step, ~16-21%) to clear the gate honestly. Full record:
+`docs/TRANSFORMER_BLOCK_AUDIT.md`.
