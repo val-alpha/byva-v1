@@ -849,3 +849,83 @@ its absolute position; the partition only decides which rows a task visits.
   from pre-fix builds (the pre-fix partition-dependent rounding is gone);
   all recorded parity gates (5e-3) are unaffected, and recorded runs were
   always self-consistent on their own machine.
+
+## Trainer GEMM backend: opt-in faer (pure Rust) A/B — WIN, backend adopted opt-in (D-0022, 2026-12-04)
+
+### Context
+
+The REA step profile (2026-12-04) attributed PyTorch's CPU training speed to
+MKL BLAS, not the framework. A standalone Stage-0 micro-bench of the three
+tied-CE GEMM shapes (n=1024, d=256, v=32768, f32, 4-thread cgroup) measured:
+
+| kernel   | MKL (ms) | byva handwritten (ms) | deficit |
+|----------|---------:|----------------------:|--------:|
+| fwd nt   | 44.5     | 75                    | +30     |
+| ghidden  | 29.0     | 61                    | +32     |
+| gtable   | 33.5     | 110                   | +76     |
+| **total**| **107.0**| **246**               | **+139**|
+
+`faer` 0.24 (pure Rust, MIT OR Apache-2.0 — D-0022-safe, no C dependency)
+matched the MKL aggregate in the same micro-bench (106-119 ms across two
+verified runs), so it was integrated as an **optional, flag-gated backend**
+(`byva-autodiff` feature `faer-gemm` + runtime env
+`BYVA_TRAIN_GEMM_BACKEND=faer`; pass-through features on byva-trainer and
+byva-cli). The default build contains none of the faer code.
+
+### Design
+
+- The three f32 dispatchers (`batched_nn`, `batched_nt`, `batched_wgrad`)
+  check the backend flag before the FMA tier; bf16 twins and all degenerate
+  contracts (fill-on-empty, REPLACE semantics) are preserved.
+- Determinism follows the binding rule from `947bc83`: the parallel
+  partition only decides WHICH fixed-width output blocks (`FAER_ROW_BLOCK`
+  = 128, batch-local grid) a task visits; every block is one
+  `Par::Seq` faer call on disjoint rows, so results are bit-identical for
+  every thread count (unit tests at {1,2,3,5,8,16} + E2E graph test).
+  faer's internal `Par::rayon` path is deliberately not used on the
+  adoption path (its k-splitting is shape/partition dependent).
+- The wgrad form consumes `a^T` as a zero-copy column-major stride view
+  (element `(l, i) = a[o, i, l0 + l]`, column stride `k`) — the exact
+  operation where the legacy path materializes a 128 MB transpose and MKL
+  pays only a CBLAS flag.
+
+### faer 0.24.4 kernel hazard (engineering note)
+
+A strided **destination** view fed to `faer::linalg::matmul::matmul` hits a
+broken kernel path in faer 0.24.4: with `row_stride == ncols` (row-major
+contiguous memory but a generic stride *type*) results are silently wrong,
+and with `row_stride > ncols` the run aborts with heap corruption
+(`malloc(): corrupted top size`). Read-back indexing on the same views is
+correct — the defect is in the kernel dispatch for non-`ContiguousFwd`
+dst stride types. The backend therefore builds every `dst` through the
+contiguous `from_row_major_slice_mut` API (a row block of a row-major
+buffer IS row-major contiguous, so this costs nothing); strided lhs/rhs
+views verified correct. Documented here because the upstream contract does
+not mention it; a minimal reproduction lives in the byva brain notes.
+
+### A/B record (this box, 2026-12-04; 5 interleaved pairs x 40 steps, TINY protocol)
+
+| arm    | p50 (ms/step) | p95 (ms/step) | final loss (x5) |
+|--------|--------------:|--------------:|-----------------|
+| legacy | 757.2         | 847.5         | 3.6067          |
+| faer   | 616.8         | 726.8         | 3.6071          |
+
+- p50 ratio faer/legacy **0.815** (delta **+140.4 ms/step**, matching the
+  +139 ms Stage-0 GEMM deficit prediction); noise band on this box is
+  +-15-30%, the win clears it and is consistent in every pair.
+- Parity (paired full-precision checkpoints, 40 steps, 11,571,712 params):
+  worst loss diff **3.374e-04** (gate 5e-3) PASS; worst weight diff
+  **3.211e-04** (gate 1e-3) PASS. Deterministic per arm (all 5 pairs
+  byte-identical diffs).
+- Decision rule (preregistered): parity PASS and >= 10% faster -> **ADOPT
+  as opt-in**. Default stays OFF; a default flip is a separate decision
+  (it changes recorded-run numerics slightly and requires re-running the
+  parity gates on the full protocol). `BYVA_TRAIN_GEMM_BACKEND=faer` is the
+  supported way to train with the backend today.
+- Honest caveats: sandbox cgroup (4 CPUs, throttled windows) — absolute
+  numbers are machine-specific, the ratio is the signal; faer compile time
+  adds ~40-60 s to a cold `--features faer-gemm` build only.
+
+Harness: `training/bench_gemm_backend_ab.py` (interleaved arms, paired
+checkpoint diff, preregistered gates; result JSON recorded in the byva
+brain and `/tmp/byva_gemm_backend_ab/gemm_backend_ab_result.json`).
