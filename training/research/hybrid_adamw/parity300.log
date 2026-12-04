@@ -1,0 +1,38 @@
+parity300.log — recorded output of parity300.py (2026-12-04)
+Environment: Xeon 6985P-C sandbox, 4 CPU (cgroup quota), torch 2.15.0+cpu
+(BLAS=MKL, AVX-512), 4 threads both arms. Single deterministic batch repeated
+every step (memorization regime). Losses/params compared pure-torch vs hybrid
+(torch fwd/bwd/CE + Rust AdamW cdylib via ctypes).
+
+step   25  loss_torch=33.876022  loss_hybrid=33.875957  loss_diff=6.485e-05
+  [elapsed 33s, 6.0 min left]
+step   50  loss_torch=22.788115  loss_hybrid=22.788019  loss_diff=9.537e-05
+step   50  MAX_PARAM_DIFF=8.199e-04  rel=1.486e-04
+  [elapsed 48s, 4.0 min left]
+step   75  loss_torch=12.765207  loss_hybrid=12.769066  loss_diff=3.859e-03
+  [elapsed 63s, 3.1 min left]
+step  100  loss_torch=0.005670  loss_hybrid=0.005689  loss_diff=1.940e-05
+step  100  MAX_PARAM_DIFF=2.340e-03  rel=4.242e-04
+  [elapsed 101s, 3.4 min left]
+step  125  loss_torch=0.000288  loss_hybrid=0.000288  loss_diff=2.737e-07
+  [elapsed 209s, 4.9 min left]
+step  150  loss_torch=0.000100  loss_hybrid=0.000100  loss_diff=9.972e-08
+step  150  MAX_PARAM_DIFF=3.615e-03  rel=6.557e-04
+  [elapsed 322s, 5.4 min left]
+step  175  loss_torch=0.000064  loss_hybrid=0.000064  loss_diff=4.527e-08
+  [elapsed 437s, 5.2 min left]
+step  200  loss_torch=0.000050  loss_hybrid=0.000050  loss_diff=3.806e-08
+step  200  MAX_PARAM_DIFF=3.646e-03  rel=6.616e-04
+  [elapsed 553s, 4.6 min left]
+step  225  loss_torch=0.000041  loss_hybrid=0.000041  loss_diff=3.352e-08
+  [elapsed 668s, 3.7 min left]
+step  250  loss_torch=0.000035  loss_hybrid=0.000035  loss_diff=2.969e-08
+step  250  MAX_PARAM_DIFF=3.643e-03  rel=6.614e-04
+  [elapsed 783s, 2.6 min left]
+step  275  loss_torch=0.000031  loss_hybrid=0.000031  loss_diff=2.934e-08
+  [elapsed 900s, 1.4 min left]
+step  300  loss_torch=0.000027  loss_hybrid=0.000027  loss_diff=2.421e-08
+step  300  MAX_PARAM_DIFF=3.640e-03  rel=6.612e-04
+  [elapsed 1018s, 0.0 min left]
+FINAL step 300: max_param_diff=3.640e-03
+DONE

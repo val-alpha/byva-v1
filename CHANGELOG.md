@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `training/research/hybrid_adamw/` — exploratory reference material for a
+  hybrid training step: a dependency-free Rust AdamW cdylib
+  (`adamw_rust.rs`) updating torch tensor memory in-place (zero-copy via
+  ctypes) while PyTorch+MKL keeps the GEMM/autograd/CE parts, plus the
+  interleaved timing harness (`bench_hybrid.py`), a 300-step parity harness
+  (`parity300.py`) with its recorded log, and results (hybrid +10-15%
+  per step, 4/4 rounds; parity aligned through the tested horizon, param
+  diff saturates at 3.6e-3 rel 6.6e-4). Not wired into the BYVA trainer;
+  kept for future reference.
 - `BYVA_TRAIN_FUSED_CE=1` experiment flag (default OFF): routes the tied-CE
   f32 backward through the column-partitioned, cache-resident fused kernel
   (`fused_ce_backward`, bit-identical across thread counts per the binding
