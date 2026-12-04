@@ -772,7 +772,7 @@ impl Trainer {
         self.step = next_step;
         self.loss_history.push(loss_value);
 
-        if self.config.eval_every > 0 && self.step % self.config.eval_every == 0 {
+        if self.config.eval_every > 0 && self.step.is_multiple_of(self.config.eval_every) {
             let held_out = self.evaluate()?;
             let mut record = EvalRecord {
                 step: self.step,

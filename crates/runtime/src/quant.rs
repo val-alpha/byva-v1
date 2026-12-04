@@ -186,6 +186,9 @@ mod x86 {
     /// that `row` and `x` are valid for reads of their own lengths; only
     /// in-bounds elements are dereferenced through unaligned loads.
     #[target_feature(enable = "avx2,fma")]
+    // The iterators' remainders feed the scalar tail below, so `as_chunks`
+    // is not a drop-in replacement here (clippy::chunks_exact_to_as_chunks).
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     pub(super) unsafe fn row_product_avx2_fma(row: &[i8], x: &[f32]) -> f32 {
         let mut accumulator = _mm256_setzero_ps();
         let mut weights = row.chunks_exact(8);
@@ -219,6 +222,8 @@ mod x86 {
     /// runtime probe) and that `row` and `x` are valid for reads of their
     /// own lengths; only in-bounds elements are dereferenced.
     #[target_feature(enable = "sse4.1")]
+    // Same remainder-driven tail as the AVX2 kernel (see above).
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     pub(super) unsafe fn row_product_sse41(row: &[i8], x: &[f32]) -> f32 {
         let mut accumulator = _mm_setzero_ps();
         let mut weights = row.chunks_exact(4);
@@ -317,7 +322,9 @@ mod tests {
         quantized.matvec(&x, &mut int8_out);
 
         for (row_index, (row_values, out_slot)) in values
-            .chunks_exact(COLS)
+            .as_chunks::<COLS>()
+            .0
+            .iter()
             .zip(int8_out.iter_mut())
             .enumerate()
         {
@@ -373,7 +380,9 @@ mod tests {
         quantized.matvec(&x, &mut dispatched);
         for (row_index, (row, out_slot)) in quantized
             .data
-            .chunks_exact(COLS)
+            .as_chunks::<COLS>()
+            .0
+            .iter()
             .zip(dispatched.iter_mut())
             .enumerate()
         {

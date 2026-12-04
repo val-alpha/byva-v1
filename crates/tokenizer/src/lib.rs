@@ -351,10 +351,10 @@ impl Tokenizer {
             nodes[left].generation = nodes[left].generation.saturating_add(1);
             nodes[right].alive = false;
             nodes[right].generation = nodes[right].generation.saturating_add(1);
-            if let Some(next_index) = next {
-                if let Some(next_node) = nodes.get_mut(next_index) {
-                    next_node.previous = Some(left);
-                }
+            if let Some(next_index) = next
+                && let Some(next_node) = nodes.get_mut(next_index)
+            {
+                next_node.previous = Some(left);
             }
 
             if let Some(previous_index) = previous {

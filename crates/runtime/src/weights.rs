@@ -211,8 +211,8 @@ impl Weights {
                 })?;
             let raw = cursor.take(byte_len as usize)?;
             let mut values = Vec::with_capacity(elements.min(i64::MAX as u64) as usize);
-            for chunk in raw.chunks_exact(4) {
-                let value = f32::from_le_bytes(chunk.try_into().map_err(|_| truncated_error())?);
+            for chunk in raw.as_chunks::<4>().0 {
+                let value = f32::from_le_bytes(*chunk);
                 if !value.is_finite() {
                     return Err(RuntimeError::NonFiniteTensor {
                         name: spec.name.clone(),

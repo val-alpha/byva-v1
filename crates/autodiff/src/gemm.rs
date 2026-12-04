@@ -19,6 +19,31 @@
 //! whole fast tier, `BYVA_TRAIN_FMA=0` keeps the bit-identical axpy tier
 //! while still allowing the blocked (non-FMA) cross-entropy path.
 
+/// AVX-512 GEMM tier gate, resolved once per process. The 512-bit tier is a
+/// strict superset of the FMA tier's preconditions: it requires the FMA tier
+/// to be on (so `BYVA_TRAIN_FMA=0`/`BYVA_TRAIN_SIMD=0` also disable it), then
+/// additionally honours its own escape hatch `BYVA_TRAIN_AVX512=0` and the
+/// runtime `avx512f` probe. The tier is deterministic per process but NOT
+/// bit-identical to the AVX2 tier (the 16-lane accumulators change the
+/// horizontal-sum lane grouping); every consumer compares tiers with
+/// tolerances, never bitwise across tiers.
+pub(super) fn avx512_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        if !fma_enabled() || std::env::var("BYVA_TRAIN_AVX512").ok().as_deref() == Some("0") {
+            return false;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("avx512f")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    })
+}
+
 /// FMA GEMM tier gate, resolved once per process. `BYVA_TRAIN_FMA=0` forces
 /// the bit-identical axpy tier; `BYVA_TRAIN_SIMD=0` disables the whole fast
 /// tier (scalar everywhere). Otherwise the tier requires both `avx2` and
@@ -659,6 +684,368 @@ mod fma {
     }
 }
 
+/// AVX-512 GEMM tier: same loop nests and tile geometry as the FMA tier but
+/// with 16-lane zmm accumulators (32 zmm registers). Register tiles stay at
+/// 6 rows x 2 vectors (12 accumulators + 2 operand vectors + 1 broadcast
+/// ~ 15 zmm), well inside the 32-register file, so the wider vectors double
+/// the FLOPs per FMA without spilling. The tier keeps its own horizontal-sum
+/// tree (`_mm512_reduce_add_ps`, a fixed d8-first balanced reduction in
+/// rustc's lowering), so results are deterministic and thread-count
+/// independent within the tier but not bit-identical to the AVX2 tier.
+#[cfg(target_arch = "x86_64")]
+mod avx512 {
+    use super::KB;
+    use std::arch::x86_64::*;
+
+    /// 16 f32 lanes per zmm register.
+    const TILE: usize = 16;
+
+    /// Fixed horizontal-sum tree for one 16-lane accumulator. rustc lowers
+    /// `_mm512_reduce_add_ps` to a deterministic pairwise (d8-first) shuffle
+    /// tree - no reassociation variability, verified empirically against a
+    /// hand-written balanced tree over 100k random inputs.
+    #[inline]
+    unsafe fn hsum_ps(v: __m512) -> f32 {
+        // Safety: caller guarantees `avx512f`.
+        unsafe { _mm512_reduce_add_ps(v) }
+    }
+
+    /// AVX-512 twin of `fma::nn_rows`: `c[i, j] = sum_l a[i, l] * b[l, j]`
+    /// with 6x32 register tiles (two zmm accumulators per row). Same loop
+    /// nest (`k-block -> 48-row block -> column tile -> row tile`), same
+    /// KB=512 k-blocking, same per-element accumulation order over `l`, and
+    /// the same scalar edge sweep - only the vector width differs.
+    ///
+    /// Safety: the process probe must have confirmed `avx512f`.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn nn_rows(
+        c: &mut [f32],
+        c_row_base: usize,
+        a: &[f32],
+        b: &[f32],
+        rows: usize,
+        k: usize,
+        n: usize,
+    ) {
+        // Safety: guaranteed by the caller contract (see module docs).
+        unsafe {
+            let a_ptr = a.as_ptr();
+            let b_ptr = b.as_ptr();
+            let c_ptr = c.as_mut_ptr();
+            let rows6 = rows - rows % 6;
+            let n32 = n - n % 32;
+            const ROW_BLOCK: usize = 48; // row tiles; multiple of 6
+            let mut kb = 0;
+            while kb < k {
+                let k_end = KB.min(k - kb);
+                let rmw = kb != 0;
+                let mut itb = 0;
+                while itb < rows6 {
+                    let ib_end = (itb + ROW_BLOCK).min(rows6);
+                    let mut jt = 0;
+                    while jt < n32 {
+                        let mut it = itb;
+                        while it < ib_end {
+                            let mut acc = [[_mm512_setzero_ps(); 2]; 6];
+                            for l in kb..kb + k_end {
+                                let bv0 = _mm512_loadu_ps(b_ptr.add(l * n + jt));
+                                let bv1 = _mm512_loadu_ps(b_ptr.add(l * n + jt + 16));
+                                for r in 0..6 {
+                                    let av = _mm512_set1_ps(*a_ptr.add((it + r) * k + l));
+                                    acc[r][0] = _mm512_fmadd_ps(av, bv0, acc[r][0]);
+                                    acc[r][1] = _mm512_fmadd_ps(av, bv1, acc[r][1]);
+                                }
+                            }
+                            for r in 0..6 {
+                                let slot0 = c_ptr.add((c_row_base + it + r) * n + jt);
+                                let slot1 = c_ptr.add((c_row_base + it + r) * n + jt + 16);
+                                if rmw {
+                                    _mm512_storeu_ps(
+                                        slot0,
+                                        _mm512_add_ps(_mm512_loadu_ps(slot0), acc[r][0]),
+                                    );
+                                    _mm512_storeu_ps(
+                                        slot1,
+                                        _mm512_add_ps(_mm512_loadu_ps(slot1), acc[r][1]),
+                                    );
+                                } else {
+                                    _mm512_storeu_ps(slot0, acc[r][0]);
+                                    _mm512_storeu_ps(slot1, acc[r][1]);
+                                }
+                            }
+                            it += 6;
+                        }
+                        jt += 32;
+                    }
+                    itb += ROW_BLOCK;
+                }
+                // Edge region: everything the full tiles did not cover.
+                for i in 0..rows {
+                    let j_start = if i >= rows6 { 0 } else { n32 };
+                    for j in j_start..n {
+                        let slot = (c_row_base + i) * n + j;
+                        let mut sum = if rmw { c[slot] } else { 0.0 };
+                        for l in kb..kb + k_end {
+                            sum += a[i * k + l] * b[l * n + j];
+                        }
+                        c[slot] = sum;
+                    }
+                }
+                kb += k_end;
+            }
+        }
+    }
+
+    /// AVX-512 twin of `fma::nt_rows`: 6x2 tiles of 16-lane k-vector
+    /// accumulators (12 zmm), 16-lane `k` sweep, scalar `k` tail.
+    ///
+    /// Safety: the process probe must have confirmed `avx512f`.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn nt_rows(
+        c: &mut [f32],
+        c_row_base: usize,
+        a: &[f32],
+        b: &[f32],
+        rows: usize,
+        n: usize,
+        k: usize,
+    ) {
+        // Safety: guaranteed by the caller contract (see module docs).
+        unsafe {
+            let a_ptr = a.as_ptr();
+            let b_ptr = b.as_ptr();
+            let c_ptr = c.as_mut_ptr();
+            let rows6 = rows - rows % 6;
+            let n2 = n - n % 2;
+            let mut it = 0;
+            while it < rows6 {
+                let mut jt = 0;
+                while jt < n2 {
+                    let mut acc = [[_mm512_setzero_ps(); 2]; 6];
+                    let mut l = 0;
+                    while l + TILE <= k {
+                        let bv0 = _mm512_loadu_ps(b_ptr.add(jt * k + l));
+                        let bv1 = _mm512_loadu_ps(b_ptr.add((jt + 1) * k + l));
+                        for r in 0..6 {
+                            let av = _mm512_loadu_ps(a_ptr.add((it + r) * k + l));
+                            acc[r][0] = _mm512_fmadd_ps(av, bv0, acc[r][0]);
+                            acc[r][1] = _mm512_fmadd_ps(av, bv1, acc[r][1]);
+                        }
+                        l += TILE;
+                    }
+                    for r in 0..6 {
+                        for (col, acc_c) in acc[r].iter().enumerate() {
+                            let mut sum = hsum_ps(*acc_c);
+                            for t in l..k {
+                                sum += a[(it + r) * k + t] * b[(jt + col) * k + t];
+                            }
+                            *c_ptr.add((c_row_base + it + r) * n + jt + col) = sum;
+                        }
+                    }
+                    jt += 2;
+                }
+                // Column edge for the full-tile rows.
+                for r in 0..6 {
+                    for j in n2..n {
+                        let mut sum = 0.0f32;
+                        for l in 0..k {
+                            sum += a[(it + r) * k + l] * b[j * k + l];
+                        }
+                        *c_ptr.add((c_row_base + it + r) * n + j) = sum;
+                    }
+                }
+                it += 6;
+            }
+            // Row edge.
+            for i in rows6..rows {
+                for j in 0..n {
+                    let mut sum = 0.0f32;
+                    for l in 0..k {
+                        sum += a[i * k + l] * b[j * k + l];
+                    }
+                    *c_ptr.add((c_row_base + i) * n + j) = sum;
+                }
+            }
+        }
+    }
+
+    /// AVX-512 twin of `fma::nt_columns`: same packed-panel column
+    /// partitioning contract (`[j0, j1)` disjoint slices, `ROW_BLOCK = 252`),
+    /// 16-lane accumulators, scalar odd-column edge.
+    ///
+    /// Safety: the process probe must have confirmed `avx512f`; the caller
+    /// must partition `[j0, j1)` disjointly across threads.
+    #[target_feature(enable = "avx512f")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn nt_columns(
+        c: &mut [f32],
+        c_row_base: usize,
+        a: &[f32],
+        b: &[f32],
+        rows: usize,
+        n: usize,
+        k: usize,
+        j0: usize,
+        j1: usize,
+    ) {
+        const ROW_BLOCK: usize = 252;
+        // Safety: guaranteed by the caller contract (see module docs).
+        unsafe {
+            let a_ptr = a.as_ptr();
+            let b_ptr = b.as_ptr();
+            let c_ptr = c.as_mut_ptr();
+            let rows6 = rows - rows % 6;
+            let n2 = n - n % 2;
+            let j_end = j1.min(n);
+            let j_full = j_end.min(n2);
+            let mut ib = 0;
+            while ib < rows6 {
+                let i_end = (ib + ROW_BLOCK).min(rows6);
+                let mut jt = j0;
+                while jt < j_full {
+                    let mut r = ib;
+                    while r < i_end {
+                        let mut acc = [[_mm512_setzero_ps(); 2]; 6];
+                        let mut l = 0;
+                        while l + TILE <= k {
+                            let bv0 = _mm512_loadu_ps(b_ptr.add(jt * k + l));
+                            let bv1 = _mm512_loadu_ps(b_ptr.add((jt + 1) * k + l));
+                            for q in 0..6 {
+                                let av = _mm512_loadu_ps(a_ptr.add((r + q) * k + l));
+                                acc[q][0] = _mm512_fmadd_ps(av, bv0, acc[q][0]);
+                                acc[q][1] = _mm512_fmadd_ps(av, bv1, acc[q][1]);
+                            }
+                            l += TILE;
+                        }
+                        for q in 0..6 {
+                            for (col, acc_c) in acc[q].iter().enumerate() {
+                                let mut sum = hsum_ps(*acc_c);
+                                for t in l..k {
+                                    sum += a[(r + q) * k + t] * b[(jt + col) * k + t];
+                                }
+                                *c_ptr.add((c_row_base + r + q) * n + jt + col) = sum;
+                            }
+                        }
+                        r += 6;
+                    }
+                    jt += 2;
+                }
+                // Odd column edge within this slice's range.
+                for j in j_full..j_end {
+                    for i in ib..i_end {
+                        let mut sum = 0.0f32;
+                        for l in 0..k {
+                            sum += a[i * k + l] * b[j * k + l];
+                        }
+                        *c_ptr.add((c_row_base + i) * n + j) = sum;
+                    }
+                }
+                ib += ROW_BLOCK;
+            }
+            // Global row edge (same scalar path as `nt_rows`).
+            for i in rows6..rows {
+                for j in j0..j_end {
+                    let mut sum = 0.0f32;
+                    for l in 0..k {
+                        sum += a[i * k + l] * b[j * k + l];
+                    }
+                    *c_ptr.add((c_row_base + i) * n + j) = sum;
+                }
+            }
+        }
+    }
+
+    /// AVX-512 twin of `fma::wgrad_rows`: 6x2 tiles of 16-lane accumulators
+    /// over the outer-product form, first `i` block writes, later blocks
+    /// read-modify-write - same fixed partial-sum fold order as the AVX2
+    /// tier.
+    ///
+    /// Safety: the process probe must have confirmed `avx512f`.
+    #[target_feature(enable = "avx512f")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn wgrad_rows(
+        c: &mut [f32],
+        c_row_base: usize,
+        a: &[f32],
+        g: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+        l0: usize,
+        l1: usize,
+    ) {
+        const IB: usize = 128;
+        // Safety: guaranteed by the caller contract (see module docs).
+        unsafe {
+            let a_ptr = a.as_ptr();
+            let g_ptr = g.as_ptr();
+            let c_ptr = c.as_mut_ptr();
+            let span = l1 - l0;
+            let span6 = span - span % 6;
+            let n32 = n - n % 32;
+            let mut jt = 0;
+            while jt < n32 {
+                let mut lt = 0;
+                while lt < span6 {
+                    for (block, ib) in (0..m).step_by(IB).enumerate() {
+                        let i_end = (ib + IB).min(m);
+                        let mut acc = [[_mm512_setzero_ps(); 2]; 6];
+                        for i in ib..i_end {
+                            let gv0 = _mm512_loadu_ps(g_ptr.add(i * n + jt));
+                            let gv1 = _mm512_loadu_ps(g_ptr.add(i * n + jt + 16));
+                            let a_row = a_ptr.add(i * k + l0 + lt);
+                            for r in 0..6 {
+                                let av = _mm512_set1_ps(*a_row.add(r));
+                                acc[r][0] = _mm512_fmadd_ps(av, gv0, acc[r][0]);
+                                acc[r][1] = _mm512_fmadd_ps(av, gv1, acc[r][1]);
+                            }
+                        }
+                        for r in 0..6 {
+                            let slot0 = c_ptr.add((c_row_base + lt + r) * n + jt);
+                            let slot1 = c_ptr.add((c_row_base + lt + r) * n + jt + 16);
+                            if block == 0 {
+                                _mm512_storeu_ps(slot0, acc[r][0]);
+                                _mm512_storeu_ps(slot1, acc[r][1]);
+                            } else {
+                                _mm512_storeu_ps(
+                                    slot0,
+                                    _mm512_add_ps(_mm512_loadu_ps(slot0), acc[r][0]),
+                                );
+                                _mm512_storeu_ps(
+                                    slot1,
+                                    _mm512_add_ps(_mm512_loadu_ps(slot1), acc[r][1]),
+                                );
+                            }
+                        }
+                    }
+                    lt += 6;
+                }
+                jt += 32;
+            }
+            // Column edge for the full-tile rows.
+            for l in 0..span6 {
+                for j in n32..n {
+                    let mut sum = 0.0f32;
+                    for i in 0..m {
+                        sum += a[i * k + l0 + l] * g[i * n + j];
+                    }
+                    *c_ptr.add((c_row_base + l) * n + j) = sum;
+                }
+            }
+            // Row edge.
+            for r in span6..span {
+                for j in 0..n {
+                    let mut sum = 0.0f32;
+                    for i in 0..m {
+                        sum += a[i * k + l0 + r] * g[i * n + j];
+                    }
+                    *c_ptr.add((c_row_base + r) * n + j) = sum;
+                }
+            }
+        }
+    }
+}
+
 /// FMA fast path for `batched_nn_rows`. Returns `false` when the tier is off,
 /// in which case the caller runs its legacy path.
 pub(super) fn batched_nn(
@@ -679,6 +1066,7 @@ pub(super) fn batched_nn(
         return true;
     }
     let min_rows = min_rows_for(k * n);
+    let use_512 = avx512_enabled();
     for_each_chunk_mut(out, min_rows * n, |start, chunk| {
         let first_row = start / n;
         let end = first_row + chunk.len() / n;
@@ -687,17 +1075,30 @@ pub(super) fn batched_nn(
             let o = r / m;
             let seg_end = ((o + 1) * m).min(end);
             let i0 = r - o * m;
-            // Safety: `fma_enabled()` probed `avx2` and `fma`.
+            // Safety: `fma_enabled()` probed `avx2` and `fma`; when
+            // `use_512`, `avx512_enabled()` additionally probed `avx512f`.
             unsafe {
-                fma::nn_rows(
-                    chunk,
-                    r - first_row,
-                    &a[(o * m + i0) * k..],
-                    &b[o * k * n..],
-                    seg_end - r,
-                    k,
-                    n,
-                );
+                if use_512 {
+                    avx512::nn_rows(
+                        chunk,
+                        r - first_row,
+                        &a[(o * m + i0) * k..],
+                        &b[o * k * n..],
+                        seg_end - r,
+                        k,
+                        n,
+                    );
+                } else {
+                    fma::nn_rows(
+                        chunk,
+                        r - first_row,
+                        &a[(o * m + i0) * k..],
+                        &b[o * k * n..],
+                        seg_end - r,
+                        k,
+                        n,
+                    );
+                }
             }
             r = seg_end;
         }
@@ -748,6 +1149,7 @@ pub(super) fn batched_nt(
         let b_ptr = SendPtr(b.as_ptr().cast_mut());
         let c_ptr = SendPtr(out.as_mut_ptr());
         std::thread::scope(|scope| {
+            let use_512 = avx512_enabled();
             for o in 0..batches {
                 for s in 0..slices {
                     let t0 = s * per_slice;
@@ -761,19 +1163,40 @@ pub(super) fn batched_nt(
                     scope.spawn(move || {
                         // Safety: each task touches a disjoint column range of
                         // batch `o`'s output rows and its own `b` batch slice;
-                        // the probe confirmed avx2+fma.
+                        // the probe confirmed avx2+fma (and avx512f when
+                        // `use_512`).
                         unsafe {
-                            fma::nt_columns(
-                                std::slice::from_raw_parts_mut(c_ptr.get().add(o * m * n), m * n),
-                                0,
-                                std::slice::from_raw_parts(a_ptr.get().add(o * m * k), m * k),
-                                std::slice::from_raw_parts(b_ptr.get().add(o * n * k), n * k),
-                                m,
-                                n,
-                                k,
-                                j0,
-                                j1,
-                            );
+                            if use_512 {
+                                avx512::nt_columns(
+                                    std::slice::from_raw_parts_mut(
+                                        c_ptr.get().add(o * m * n),
+                                        m * n,
+                                    ),
+                                    0,
+                                    std::slice::from_raw_parts(a_ptr.get().add(o * m * k), m * k),
+                                    std::slice::from_raw_parts(b_ptr.get().add(o * n * k), n * k),
+                                    m,
+                                    n,
+                                    k,
+                                    j0,
+                                    j1,
+                                );
+                            } else {
+                                fma::nt_columns(
+                                    std::slice::from_raw_parts_mut(
+                                        c_ptr.get().add(o * m * n),
+                                        m * n,
+                                    ),
+                                    0,
+                                    std::slice::from_raw_parts(a_ptr.get().add(o * m * k), m * k),
+                                    std::slice::from_raw_parts(b_ptr.get().add(o * n * k), n * k),
+                                    m,
+                                    n,
+                                    k,
+                                    j0,
+                                    j1,
+                                );
+                            }
                         }
                     });
                 }
@@ -782,6 +1205,7 @@ pub(super) fn batched_nt(
         return true;
     }
     let min_rows = min_rows_for(k * n);
+    let use_512 = avx512_enabled();
     for_each_chunk_mut(out, min_rows * n, |start, chunk| {
         let first_row = start / n;
         let end = first_row + chunk.len() / n;
@@ -790,17 +1214,30 @@ pub(super) fn batched_nt(
             let o = r / m;
             let seg_end = ((o + 1) * m).min(end);
             let i0 = r - o * m;
-            // Safety: `fma_enabled()` probed `avx2` and `fma`.
+            // Safety: `fma_enabled()` probed `avx2` and `fma`; when
+            // `use_512`, `avx512_enabled()` additionally probed `avx512f`.
             unsafe {
-                fma::nt_rows(
-                    chunk,
-                    r - first_row,
-                    &a[(o * m + i0) * k..],
-                    &b[o * n * k..],
-                    seg_end - r,
-                    n,
-                    k,
-                );
+                if use_512 {
+                    avx512::nt_rows(
+                        chunk,
+                        r - first_row,
+                        &a[(o * m + i0) * k..],
+                        &b[o * n * k..],
+                        seg_end - r,
+                        n,
+                        k,
+                    );
+                } else {
+                    fma::nt_rows(
+                        chunk,
+                        r - first_row,
+                        &a[(o * m + i0) * k..],
+                        &b[o * n * k..],
+                        seg_end - r,
+                        n,
+                        k,
+                    );
+                }
             }
             r = seg_end;
         }
@@ -841,6 +1278,7 @@ pub(super) fn batched_wgrad(
         return batched_nn(out, &at, g, batches, k, m, n);
     }
     let min_rows = min_rows_for(m * n);
+    let use_512 = avx512_enabled();
     for_each_chunk_mut(out, min_rows * n, |start, chunk| {
         let first_row = start / n;
         let end = first_row + chunk.len() / n;
@@ -849,19 +1287,34 @@ pub(super) fn batched_wgrad(
             let o = r / k;
             let seg_end = ((o + 1) * k).min(end);
             let l0 = r - o * k;
-            // Safety: `fma_enabled()` probed `avx2` and `fma`.
+            // Safety: `fma_enabled()` probed `avx2` and `fma`; when
+            // `use_512`, `avx512_enabled()` additionally probed `avx512f`.
             unsafe {
-                fma::wgrad_rows(
-                    chunk,
-                    r - first_row,
-                    &a[o * m * k..],
-                    &g[o * m * n..],
-                    m,
-                    k,
-                    n,
-                    l0,
-                    seg_end - o * k,
-                );
+                if use_512 {
+                    avx512::wgrad_rows(
+                        chunk,
+                        r - first_row,
+                        &a[o * m * k..],
+                        &g[o * m * n..],
+                        m,
+                        k,
+                        n,
+                        l0,
+                        seg_end - o * k,
+                    );
+                } else {
+                    fma::wgrad_rows(
+                        chunk,
+                        r - first_row,
+                        &a[o * m * k..],
+                        &g[o * m * n..],
+                        m,
+                        k,
+                        n,
+                        l0,
+                        seg_end - o * k,
+                    );
+                }
             }
             r = seg_end;
         }
@@ -921,6 +1374,170 @@ mod tests {
                 assert_eq!(out, reference, "rows={rows} n={n} k={k} slices={slices}");
             }
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx512_nt_columns_matches_nt_rows_bitwise_all_partitions() {
+        if !super::avx512_enabled() {
+            return;
+        }
+        // Same partition matrix as the AVX2-tier bitwise test: both kernels
+        // run in the SAME tier, so their tile membership and accumulation
+        // order must agree bit-for-bit on every slice split.
+        for (rows, n, k) in [
+            (12usize, 8usize, 16usize),
+            (13, 9, 17),
+            (256, 64, 256),
+            (257, 33, 24),
+            (300, 7, 40),
+        ] {
+            let mut state = 11u64;
+            let mut next = move || {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) as f32 / u32::MAX as f32 - 0.5
+            };
+            let a: Vec<f32> = (0..rows * k).map(|_| next()).collect();
+            let b: Vec<f32> = (0..n * k).map(|_| next()).collect();
+            let mut reference = vec![0.0f32; rows * n];
+            // Safety: avx512_enabled() probed avx512f.
+            unsafe {
+                super::avx512::nt_rows(&mut reference, 0, &a, &b, rows, n, k);
+            }
+            for slices in [1usize, 2, 3, 5, 8] {
+                let mut out = vec![0.0f32; rows * n];
+                let tiles_total = n / 2;
+                let per_slice = tiles_total.div_ceil(slices);
+                let real_slices = tiles_total.div_ceil(per_slice);
+                for s in 0..real_slices {
+                    let t0 = s * per_slice;
+                    let t1 = ((s + 1) * per_slice).min(tiles_total);
+                    let j0 = t0 * 2;
+                    let j1 = if s == real_slices - 1 { n } else { t1 * 2 };
+                    // Safety: disjoint column slices, one at a time here.
+                    unsafe {
+                        super::avx512::nt_columns(&mut out, 0, &a, &b, rows, n, k, j0, j1);
+                    }
+                }
+                assert_eq!(out, reference, "rows={rows} n={n} k={k} slices={slices}");
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx512_kernels_match_scalar_reference_within_tolerance() {
+        if !super::avx512_enabled() {
+            return;
+        }
+        let mut state = 77u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32 - 0.5
+        };
+        // Shapes exercise: full tiles, 6-row tails, 32-column tails, odd n,
+        // k tails (k not a multiple of 16), and the k-block boundary (k=600
+        // > KB=512).
+        for (rows, k, n) in [
+            (12usize, 16usize, 40usize),
+            (13, 17, 33),
+            (48, 256, 64),
+            (7, 600, 9),
+            (19, 130, 70),
+        ] {
+            let a: Vec<f32> = (0..rows * k).map(|_| next()).collect();
+            let b_nn: Vec<f32> = (0..k * n).map(|_| next()).collect();
+            let b_nt: Vec<f32> = (0..n * k).map(|_| next()).collect();
+            let g: Vec<f32> = (0..rows * n).map(|_| next()).collect();
+
+            // nn
+            let mut out = vec![0.0f32; rows * n];
+            // Safety: avx512_enabled() probed avx512f.
+            unsafe {
+                super::avx512::nn_rows(&mut out, 0, &a, &b_nn, rows, k, n);
+            }
+            let mut want = vec![0.0f32; rows * n];
+            for i in 0..rows {
+                for j in 0..n {
+                    let mut sum = 0.0f32;
+                    for l in 0..k {
+                        sum += a[i * k + l] * b_nn[l * n + j];
+                    }
+                    want[i * n + j] = sum;
+                }
+            }
+            for (got, exp) in out.iter().zip(&want) {
+                assert!((got - exp).abs() <= 1e-3 * exp.abs().max(1.0) + 1e-4);
+            }
+
+            // nt
+            let mut out_t = vec![0.0f32; rows * n];
+            // Safety: avx512_enabled() probed avx512f.
+            unsafe {
+                super::avx512::nt_rows(&mut out_t, 0, &a, &b_nt, rows, n, k);
+            }
+            for i in 0..rows {
+                for j in 0..n {
+                    let mut sum = 0.0f32;
+                    for l in 0..k {
+                        sum += a[i * k + l] * b_nt[j * k + l];
+                    }
+                    assert!(
+                        (out_t[i * n + j] - sum).abs() <= 1e-3 * sum.abs().max(1.0) + 1e-4,
+                        "nt rows={rows} k={k} n={n} i={i} j={j}"
+                    );
+                }
+            }
+
+            // wgrad: c[l, j] = sum_i a[i, l] * g[i, j]
+            let mut out_w = vec![0.0f32; k * n];
+            // Safety: avx512_enabled() probed avx512f.
+            unsafe {
+                super::avx512::wgrad_rows(&mut out_w, 0, &a, &g, rows, k, n, 0, k);
+            }
+            for l in 0..k {
+                for j in 0..n {
+                    let mut sum = 0.0f32;
+                    for i in 0..rows {
+                        sum += a[i * k + l] * g[i * n + j];
+                    }
+                    assert!(
+                        (out_w[l * n + j] - sum).abs() <= 1e-3 * sum.abs().max(1.0) + 1e-4,
+                        "wgrad rows={rows} k={k} n={n} l={l} j={j}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx512_dispatch_is_deterministic_across_calls() {
+        if !super::avx512_enabled() {
+            return;
+        }
+        let mut state = 91u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32 - 0.5
+        };
+        let (batches, m, n, k) = (2usize, 300usize, 96usize, 130usize);
+        let a: Vec<f32> = (0..batches * m * k).map(|_| next()).collect();
+        let bt: Vec<f32> = (0..batches * n * k).map(|_| next()).collect();
+        let mut first = vec![0.0f32; batches * m * n];
+        let mut second = vec![0.0f32; batches * m * n];
+        assert!(super::batched_nt(&mut first, &a, &bt, batches, m, n, k));
+        assert!(super::batched_nt(&mut second, &a, &bt, batches, m, n, k));
+        assert_eq!(
+            first, second,
+            "batched_nt must be deterministic per process"
+        );
     }
 
     #[test]

@@ -105,17 +105,17 @@ impl Shard {
                 });
             }
             let document = Self::parse_document(shard_name, path, line_number, line)?;
-            if let Some(previous) = &previous_id {
-                if document.id.as_str() <= previous.as_str() {
-                    return Err(DataError::InvalidShard {
-                        path: path.to_string(),
-                        line: line_number,
-                        reason: format!(
-                            "document ids must be strictly increasing; {} follows {}",
-                            document.id, previous
-                        ),
-                    });
-                }
+            if let Some(previous) = &previous_id
+                && document.id.as_str() <= previous.as_str()
+            {
+                return Err(DataError::InvalidShard {
+                    path: path.to_string(),
+                    line: line_number,
+                    reason: format!(
+                        "document ids must be strictly increasing; {} follows {}",
+                        document.id, previous
+                    ),
+                });
             }
             previous_id = Some(document.id.clone());
             documents.push(document);
@@ -200,21 +200,20 @@ pub fn load_shards(manifest: &crate::Manifest, dir: &Path) -> Result<Vec<Shard>,
     let mut previous_id: Option<String> = None;
     for entry in manifest.shards() {
         let shard = Shard::load(dir, entry)?;
-        if let Some(first) = shard.documents.first() {
-            if let Some(previous) = &previous_id {
-                if first.id.as_str() <= previous.as_str() {
-                    return Err(DataError::ManifestMismatch {
-                        path: shard.path,
-                        reason: format!(
-                            "document ids must be strictly increasing across shards; {} follows {}",
-                            first.id, previous
-                        ),
-                    });
-                }
-            }
-            if let Some(last) = shard.documents.last() {
-                previous_id = Some(last.id.clone());
-            }
+        if let Some(first) = shard.documents.first()
+            && let Some(previous) = &previous_id
+            && first.id.as_str() <= previous.as_str()
+        {
+            return Err(DataError::ManifestMismatch {
+                path: shard.path,
+                reason: format!(
+                    "document ids must be strictly increasing across shards; {} follows {}",
+                    first.id, previous
+                ),
+            });
+        }
+        if let Some(last) = shard.documents.last() {
+            previous_id = Some(last.id.clone());
         }
         shards.push(shard);
     }

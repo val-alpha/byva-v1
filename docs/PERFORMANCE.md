@@ -642,3 +642,90 @@ so the candidate is closed with data.
   meaningful lever would be a fundamentally different GEMM structure
   (e.g. larger register tiles needing AVX-512, or fusing the CE backward
   scale/shift into `nn`), or acceleration elsewhere in the step profile.
+
+## Trainer GEMM tier: AVX-512 16-lane kernels + runtime-gated dispatch (D-0022 Rev 2, tenth slice)
+
+- Date: 2026-12-04. Toolchain: rustc 1.100.0 release; same sandbox
+  (Xeon 6985P-C, 5 cores; avx512f/bw/cd/dq/vl/fp16/bf16/vnni
+  verified). MSRV bumped 1.85 -> 1.89 (see below).
+- Research-first protocol (external references cross-checked against
+  independent local verification before use): Colfax Research
+  (AVX-512 FMA latency/throughput, 2 FMA ports, 32 zmm registers),
+  a public SGEMM formulation write-up (outer-product register budget
+  MR*(NR/VL)+NR/VL+1 <= 32, classic 6x16 AVX2 tile), Tommesani
+  (opmask/masked-load tails), and a Rust-vs-C intrinsics survey
+  (AVX-512 can lose to AVX2 via downclocking; feature detection must
+  be cached and hoisted). Key license/feasibility check: AVX-512 is a
+  public ISA (Intel SDM Vol. 2), royalty-free, stabilized in Rust
+  1.89 (`core::arch::x86_64`, `_mm512_*` intrinsics) with
+  `is_x86_feature_detected!("avx512f")` support - no binaries,
+  no reverse engineering needed.
+- Local empirical verification (standalone cargo project, edition
+  2024) BEFORE any repo code: `avx512f` detected at runtime;
+  `_mm512_fmadd_ps` exact per spec; `_mm512_reduce_add_ps` horizontal
+  sum equals the AVX2-style balanced tree bit-for-bit on 100k random
+  inputs (0 differing bits) - so the fixed reduction tree stays
+  deterministic; masked-tail loads (`_mm512_maskz_loadu_ps`) correct;
+  compute-bound FMA probe (12 independent register-resident chains,
+  median of 5 stable runs): **AVX-512 363 GFLOP/s vs AVX2 257
+  GFLOP/s = 1.41x ceiling**; bandwidth-bound probe only 1.05-1.08x.
+  Cross-k dot-product grouping changes bits (verified a != b), so the
+  512 tier is NOT bit-identical to the AVX2 tier -> tolerance tests.
+- Tier design (`crates/autodiff/src/gemm.rs`): new
+  `avx512_enabled()` gate, strictly below FMA in the hierarchy
+  (avx512 ⊆ fma ⊆ blocked ⊆ scalar): requires `fma_enabled()`,
+  `BYVA_TRAIN_AVX512 != "0"` (escape hatch), and runtime
+  `is_x86_feature_detected!("avx512f")`; cached in a `OnceLock` per
+  process. `mod avx512` holds four 16-lane twins of the AVX2
+  kernels, same fixed partitions and register discipline, doubling
+  lane width: `nn_rows` (6x32 tile, 12 zmm accumulators, KB=512
+  unchanged, RMW per k-block), `nt_rows` (6x2), `nt_columns`
+  (ROW_BLOCK=252), `wgrad_rows` (IB=128), with `hsum_ps` =
+  `_mm512_reduce_add_ps`. Dispatchers (`batched_nn` / `batched_nt` /
+  `batched_wgrad`) pick the tier once per call; tall-m wgrad routes
+  through transpose + `batched_nn`, so it picks up 512 automatically.
+- New tests (3): the `nt_columns`/`nt_rows` 512 pair stays bitwise
+  equal across every partition; all four 512 kernels match a scalar
+  reference within tolerance on full tiles, ragged edges, and
+  `n`/`k` below lane width (shapes 12/16/40, 13/17/33, 48/256/64,
+  7/600/9, 19/130/70); dispatch is deterministic across repeated
+  calls. Workspace: 246 tests pass, 0 failures (512 tier active on
+  this sandbox).
+- Measured speedups (honest, medians of interleaved runs, shape
+  tied-CE n=1024 / vocab=32768 / d=256, 15 samples per op):
+  `ghidden` 74.0 -> 61.4 ms (**1.20x**), `gtable` 124.5 -> 110.4 ms
+  (**1.13x**), `nt_fwd` 77.8 -> 75.0 ms (**1.04x**). All three are
+  bandwidth-bound at these shapes, so the 1.41x FMA ceiling is not
+  reachable; the gain matches the arithmetic-intensity headroom.
+- Trainer-level A/B (d128/4L, tb1280, 12 steps, 3 runs x 2 tiers,
+  CLI): AVX2 median total ~11.12 s vs AVX-512 ~10.88 s = **-2.2%**
+  wall-clock, consistent with the isolated ~3-9% op-level gains
+  diluted by init/IO/shuffle overhead. Parity gate end-to-end with
+  the 512 tier active: **PASS** - max loss diff 8.900e-07 (gate
+  5e-3), max weight diff 4.167e-05 (gate 1e-3), tighter than the
+  AVX2 tier's 3.8e-06 / 6.5e-05.
+- E5 (recorded non-win, fully reverted): 6x64 `nn_rows64` tile
+  (24 zmm accumulators + 4 b + 1 av = 29 zmm, 128 KB b-tile) measured
+  138-172 ms/op vs ~61 ms baseline on the ghidden shape - **2.3x
+  WORSE**; the doubled b panel thrashes L1/L2. Removed; the 6x32
+  tile stays.
+- MSRV: workspace `rust-version` bumped 1.85 -> 1.89 because the
+  AVX-512 intrinsics stabilized in 1.89; decision recorded as an
+  amendment to D-0004 in `docs/DECISIONS.md`. Runtime dispatch is
+  unaffected: binaries still run on pre-AVX-512 CPUs (tier falls
+  back to FMA/AVX2/scalar by detection).
+- Lint cleanup (rustc/clippy 1.100 emits new lints vs the CI
+  toolchain that reviewed earlier slices): `chunks_exact_to_as_chunks`
+  refactors across autodiff/data/model/trainer/runtime/convert
+  (with `#[allow]` + comments in the two `runtime/quant` sites where
+  the iterator remainder drives a scalar tail), let-chains
+  `collapsible_if` collapses in data/tokenizer/trainer, and
+  `manual_is_multiple_of` in model/trainer. No behavior change;
+  full gate green after: fmt, clippy `-D warnings`, 246 release
+  tests, cargo doc, python unittest (75 OK, 1 skipped).
+- Gate status (honest record): K6 (>= 2x PyTorch) unchanged at
+  ~0.34x (trainer p50 ~0.803 s/step vs PyTorch 0.314). The 512 tier
+  is a free, runtime-gated win (~2-9% depending on level), but the
+  tied-CE ops remain bandwidth-bound; the next structural lever is
+  fusing the CE-backward scale/shift into `nn`, reducing the cached
+  `probs` traffic, or moving the exp sweep off the critical path.

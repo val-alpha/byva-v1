@@ -29,6 +29,10 @@ Add dated entries for material decisions. Record superseded decisions rather tha
 - Decision: Use stable Rust, Rust 2024 edition, a declared Rust 1.85 minimum, workspace lint configuration, rustfmt, Clippy, and GitHub Actions checks.
 - Rationale: A stable compiler baseline and repeatable CI reduce integration risk.
 - Consequences: Dependency upgrades must respect the declared MSRV. CI is authoritative for its declared toolchain; local results must be reported separately.
+- Amendment (2026-12-04, PR #21 slice 10): MSRV raised 1.85 -> 1.89. The AVX-512 GEMM tier
+  (`avx512f` intrinsics) stabilized in Rust 1.89, so the 1.89 floor is the minimum that can
+  compile the tier; runtime dispatch keeps older CPUs fully supported (the tier only activates
+  when the CPU probes `avx512f`, and `BYVA_TRAIN_AVX512=0` disables it outright).
 
 ## D-0005 — GPU backend strategy
 - Status: Provisional

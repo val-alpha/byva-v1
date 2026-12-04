@@ -2138,7 +2138,7 @@ mod axpy_avx2 {
 /// order, vectorizer-friendly).
 fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0.0f32; 4];
-    for (a_chunk, b_chunk) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+    for (a_chunk, b_chunk) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
         for lane in 0..4 {
             acc[lane] += a_chunk[lane] * b_chunk[lane];
         }
