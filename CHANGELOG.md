@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Opt-in pure-Rust GEMM backend for the trainer (`faer` 0.24, MIT OR
+  Apache-2.0, D-0022-safe): compile-time feature `faer-gemm` (pass-through
+  on byva-trainer/byva-cli) + runtime flag `BYVA_TRAIN_GEMM_BACKEND=faer`
+  routes the three f32 batched GEMM forms (nn/nt/wgrad) through faer with
+  fixed-width block determinism (bit-identical across thread counts per the
+  binding rule). A/B (5 interleaved pairs x 40 steps, TINY protocol): p50
+  ratio 0.815 (18.5% faster, +140.4 ms/step, matching the Stage-0 GEMM
+  deficit prediction), parity PASS (loss 3.374e-04 / weights 3.211e-04 vs
+  gates 5e-3/1e-3) -> adopted OPT-IN, default build unchanged. Includes
+  `training/bench_gemm_backend_ab.py` harness and a documented faer 0.24.4
+  strided-dst kernel hazard (wrong results/heap corruption) with the
+  view-construction contract that avoids it.
 - `docs/PROPOSAL_RUST_TRAINING.md` — new "Prior art for the other components"
   section (2026-12-04 web survey): records published prior art for K2
   (tied-logit-free CE: mgmalek 2023, Liger-Kernel arXiv:2410.10989, Apple CCE

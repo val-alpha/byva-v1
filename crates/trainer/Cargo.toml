@@ -16,5 +16,10 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
+[features]
+# Pass-through: compile the autodiff crate's optional faer GEMM backend
+# (opt-in experiment; the runtime flag is `BYVA_TRAIN_GEMM_BACKEND=faer`).
+faer-gemm = ["byva-autodiff/faer-gemm"]
+
 [lints]
 workspace = true

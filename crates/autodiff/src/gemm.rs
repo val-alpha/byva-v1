@@ -323,6 +323,263 @@ fn for_each_row_range_aligned(
     });
 }
 
+// ---------------------------------------------------------------------------
+// faer GEMM backend (experiment, D-0022-safe: `faer` is a pure-Rust, MIT OR
+// Apache-2.0 crate; no C dependency enters the build). Compiled only under the
+// `faer-gemm` feature and activated at runtime with
+// `BYVA_TRAIN_GEMM_BACKEND=faer`; the default build contains none of this
+// code, so the shipped binary is byte-for-byte the legacy one.
+//
+// Determinism (binding rule from `947bc83`): the parallel partition only
+// decides WHICH fixed-width output blocks a task visits. Block width is
+// `FAER_ROW_BLOCK` and the block grid is a pure function of the shape (never
+// of the thread count), so the matrix shape faer sees per call - and
+// therefore faer's internal accumulation order - is deterministic. Blocks are
+// disjoint, each is computed by a single `Par::Seq` faer call, and no result
+// crosses a block boundary, so outputs are bit-identical for every thread
+// count (asserted by the `faer_*_bit_identical_across_thread_counts` tests).
+// The internal `Par::rayon` path of faer is deliberately NOT used on the
+// adoption path: its k-splitting depends on the operand shape, which would
+// make the accumulation order thread-count dependent.
+#[cfg(feature = "faer-gemm")]
+mod faer_backend {
+    use faer::linalg::matmul::matmul;
+    use faer::{Accum, MatMut, MatRef, Par};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::SendPtr;
+    use crate::parallel_threads;
+
+    /// Fixed output-row block width (rows per batch). Chosen so each faer
+    /// call on the tied-CE shapes sees a cache-resident lhs panel (128 x k)
+    /// while keeping the grid - and therefore every element's accumulation
+    /// order - a pure function of the shape.
+    pub(super) const FAER_ROW_BLOCK: usize = 128;
+
+    static FAER_GEMM: AtomicBool = AtomicBool::new(false);
+    static FAER_GEMM_INIT: OnceLock<()> = OnceLock::new();
+
+    /// Runtime gate: requires the `faer-gemm` feature (compile time) AND
+    /// `BYVA_TRAIN_GEMM_BACKEND=faer` (run time). Plain atomic + OnceLock
+    /// (same pattern as `BF16_PROBS`) so tests can toggle without
+    /// process-env races.
+    pub(super) fn faer_gemm_enabled() -> bool {
+        FAER_GEMM_INIT.get_or_init(|| {
+            if std::env::var("BYVA_TRAIN_GEMM_BACKEND").ok().as_deref() == Some("faer") {
+                FAER_GEMM.store(true, Ordering::Relaxed);
+            }
+        });
+        FAER_GEMM.load(Ordering::Relaxed)
+    }
+
+    /// Test-only override hook (same spirit as `set_forced_parallel_threads`):
+    /// lets unit tests flip the backend without touching the process
+    /// environment (the harness uses the env var).
+    #[cfg(test)]
+    pub(super) fn set_faer_gemm_for_test(on: bool) {
+        FAER_GEMM.store(on, Ordering::Relaxed);
+    }
+
+    /// Parallel map over the fixed block grid: block `b` of batch `o` covers
+    /// batch-local output rows `[b*FAER_ROW_BLOCK, min((b+1)*FAER_ROW_BLOCK,
+    /// m_per_batch))`. Task `t` visits the contiguous block range
+    /// `[t*per_task, (t+1)*per_task)`; per_task is a pure function of
+    /// `(batches, m_per_batch, threads)`, so the union of visited blocks is
+    /// always the full disjoint grid. Mirrors the spawn pattern of
+    /// [`super::for_each_row_range_aligned`] (one scope, no per-batch
+    /// spawning).
+    fn for_each_faer_block(
+        batches: usize,
+        m_per_batch: usize,
+        f: impl Fn(usize, usize, usize) + Sync + Send,
+    ) {
+        if batches == 0 || m_per_batch == 0 {
+            return;
+        }
+        let blocks_per_batch = m_per_batch.div_ceil(FAER_ROW_BLOCK);
+        let total_blocks = batches * blocks_per_batch;
+        let threads = parallel_threads();
+        let tasks = if threads <= 1 {
+            1
+        } else {
+            total_blocks.min(threads).max(1)
+        };
+        let per_task = total_blocks.div_ceil(tasks);
+        let f_ref = &f;
+        std::thread::scope(|scope| {
+            for task in 0..tasks {
+                let start_block = task * per_task;
+                if start_block >= total_blocks {
+                    break;
+                }
+                let end_block = ((task + 1) * per_task).min(total_blocks);
+                scope.spawn(move || {
+                    for block in start_block..end_block {
+                        let o = block / blocks_per_batch;
+                        let local = block % blocks_per_batch;
+                        let r0 = local * FAER_ROW_BLOCK;
+                        let r1 = (r0 + FAER_ROW_BLOCK).min(m_per_batch);
+                        f_ref(o, r0, r1);
+                    }
+                });
+            }
+        });
+    }
+
+    /// faer path for [`super::batched_nn`]:
+    /// `out[batches, m, n] = a[batches, m, k] x b[batches, k, n]`.
+    /// Zero-copy views. VIEW-CONSTRUCTION CONTRACT (verified against faer
+    /// 0.24.4 kernels in a standalone sweep, 21 shapes incl. the production
+    /// tied-CE shapes and all tail cases): `dst` MUST be built through the
+    /// contiguous `from_row_major_slice_mut` API - a dst view carrying a
+    /// generic (non-`ContiguousFwd`) stride type hits a broken kernel path
+    /// in faer 0.24.4 (wrong results, in some shapes heap corruption), even
+    /// when the underlying memory is row-major contiguous. A row block of a
+    /// row-major buffer IS row-major contiguous, so this costs nothing.
+    /// Strided lhs/rhs views are fine. REPLACE contract, identical to the
+    /// legacy dispatcher's.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn batched_nn_faer(
+        out: &mut [f32],
+        a: &[f32],
+        b: &[f32],
+        batches: usize,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> bool {
+        let rows = batches * m;
+        if rows == 0 || n == 0 || k == 0 || batches == 0 || m == 0 {
+            out.fill(0.0);
+            return true;
+        }
+        let out_ptr = SendPtr(out.as_mut_ptr());
+        for_each_faer_block(batches, m, |o, r0, r1| {
+            let span = r1 - r0;
+            // Safety: the fixed block grid keeps every view inside its batch
+            // (`r1 <= m`, `l1 <= k` below), and the raw pointer spans exactly
+            // the rows this task owns; the underlying buffers outlive the
+            // `std::thread::scope` joins.
+            unsafe {
+                let dst = MatMut::from_row_major_slice_mut(
+                    std::slice::from_raw_parts_mut(out_ptr.get().add((o * m + r0) * n), span * n),
+                    span,
+                    n,
+                );
+                let lhs =
+                    MatRef::from_row_major_slice(&a[(o * m + r0) * k..(o * m + r1) * k], span, k);
+                let rhs = MatRef::from_row_major_slice(&b[o * k * n..(o + 1) * k * n], k, n);
+                matmul(dst, Accum::Replace, lhs, rhs, 1.0_f32, Par::Seq);
+            }
+        });
+        true
+    }
+
+    /// faer path for [`super::batched_nt`]:
+    /// `out[batches, m, n] = a[batches, m, k] x b[batches, n, k]^T`. The
+    /// rhs transpose is a zero-copy view over the contiguous batch slice,
+    /// mirroring how MKL serves transposed operands through a CBLAS flag
+    /// without materializing them. Same dst contract as `batched_nn_faer`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn batched_nt_faer(
+        out: &mut [f32],
+        a: &[f32],
+        b: &[f32],
+        batches: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> bool {
+        let rows = batches * m;
+        if rows == 0 || n == 0 || k == 0 || batches == 0 || m == 0 {
+            out.fill(0.0);
+            return true;
+        }
+        let out_ptr = SendPtr(out.as_mut_ptr());
+        for_each_faer_block(batches, m, |o, r0, r1| {
+            let span = r1 - r0;
+            // Safety: same block-grid argument as `batched_nn_faer`.
+            unsafe {
+                let dst = MatMut::from_row_major_slice_mut(
+                    std::slice::from_raw_parts_mut(out_ptr.get().add((o * m + r0) * n), span * n),
+                    span,
+                    n,
+                );
+                let lhs =
+                    MatRef::from_row_major_slice(&a[(o * m + r0) * k..(o * m + r1) * k], span, k);
+                let rhs =
+                    MatRef::from_row_major_slice(&b[o * n * k..(o + 1) * n * k], n, k).transpose();
+                matmul(dst, Accum::Replace, lhs, rhs, 1.0_f32, Par::Seq);
+            }
+        });
+        true
+    }
+
+    /// faer path for [`super::batched_wgrad`]:
+    /// `out[batches, k, n] = sum_i a[batches, i, k] (x) g[batches, i, n]`,
+    /// computed per batch as `a^T x g` where `a^T` is a zero-copy stride
+    /// view - this is the shape where the legacy path pays a full 128 MB
+    /// transpose materialization and MKL pays only a CBLAS flag. The lhs
+    /// view is built directly as column-major `[span, m]` with column
+    /// stride `k` (element `(l, i) = a[o, i, l0 + l]`), no transpose object.
+    /// REPLACE contract (the legacy tall-`m` route ends in `batched_nn`,
+    /// which also replaces). Same dst contract as `batched_nn_faer`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn batched_wgrad_faer(
+        out: &mut [f32],
+        a: &[f32],
+        g: &[f32],
+        batches: usize,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> bool {
+        let rows = batches * k;
+        if rows == 0 || n == 0 || m == 0 || batches == 0 || k == 0 {
+            out.fill(0.0);
+            return true;
+        }
+        let out_ptr = SendPtr(out.as_mut_ptr());
+        // Output rows per batch are the `k` dimension.
+        for_each_faer_block(batches, k, |o, l0, l1| {
+            let span = l1 - l0;
+            // Safety: `span <= k` and the view starts at batch `o`'s first
+            // `a` row, so the strided lhs view's last element
+            // `k*(m-1) + span` never exceeds the batch slice length
+            // (`l1 - l0 <= k - l0`); `out`/`g` views stay inside the batch
+            // as in the other forms.
+            unsafe {
+                let dst = MatMut::from_row_major_slice_mut(
+                    std::slice::from_raw_parts_mut(out_ptr.get().add((o * k + l0) * n), span * n),
+                    span,
+                    n,
+                );
+                let lhs = MatRef::from_column_major_slice_with_stride(
+                    &a[o * m * k + l0..(o + 1) * m * k],
+                    span,
+                    m,
+                    k,
+                );
+                let rhs = MatRef::from_row_major_slice(&g[o * m * n..(o + 1) * m * n], m, n);
+                matmul(dst, Accum::Replace, lhs, rhs, 1.0_f32, Par::Seq);
+            }
+        });
+        true
+    }
+}
+
+/// Diagnostic/test hook (feature `faer-gemm`): crate-wide toggle for the
+/// faer GEMM backend so the graph-level A/B tests can flip it without
+/// process-env races (same spirit and pattern as
+/// [`crate::set_forced_parallel_threads`]). Test builds only - production
+/// activation is the `BYVA_TRAIN_GEMM_BACKEND=faer` environment variable.
+#[doc(hidden)]
+#[cfg(all(test, feature = "faer-gemm"))]
+pub fn set_faer_gemm_backend_for_test(on: bool) {
+    faer_backend::set_faer_gemm_for_test(on);
+}
+
 #[cfg(target_arch = "x86_64")]
 mod fma {
     use super::{KB, TILE};
@@ -1479,6 +1736,14 @@ pub(super) fn batched_nn(
     k: usize,
     n: usize,
 ) -> bool {
+    #[cfg(feature = "faer-gemm")]
+    {
+        if faer_backend::faer_gemm_enabled()
+            && faer_backend::batched_nn_faer(out, a, b, batches, m, k, n)
+        {
+            return true;
+        }
+    }
     if !fma_enabled() {
         return false;
     }
@@ -1718,6 +1983,14 @@ pub(super) fn batched_nt(
     n: usize,
     k: usize,
 ) -> bool {
+    #[cfg(feature = "faer-gemm")]
+    {
+        if faer_backend::faer_gemm_enabled()
+            && faer_backend::batched_nt_faer(out, a, b, batches, m, n, k)
+        {
+            return true;
+        }
+    }
     if !fma_enabled() {
         return false;
     }
@@ -1860,6 +2133,14 @@ pub(super) fn batched_wgrad(
     k: usize,
     n: usize,
 ) -> bool {
+    #[cfg(feature = "faer-gemm")]
+    {
+        if faer_backend::faer_gemm_enabled()
+            && faer_backend::batched_wgrad_faer(out, a, g, batches, m, k, n)
+        {
+            return true;
+        }
+    }
     if !fma_enabled() {
         return false;
     }
@@ -2611,5 +2892,170 @@ mod tests {
         let restored = run();
         assert_eq!(restored.0, baseline.0, "hook restore must return to auto");
         assert_eq!(restored.1, baseline.1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// faer GEMM backend tests (feature `faer-gemm`; absent from the default
+// build). Every test toggles the process-global backend flag, so they
+// serialize on `TEST_HOOK_LOCK` (same discipline as `THREAD_LOCK` in
+// `graph.rs`).
+// ---------------------------------------------------------------------------
+#[cfg(all(test, feature = "faer-gemm"))]
+mod faer_gemm_tests {
+    use super::faer_backend::{FAER_ROW_BLOCK, set_faer_gemm_for_test};
+    use super::{batched_nn, batched_nt, batched_wgrad};
+    use crate::{TEST_HOOK_LOCK, set_forced_parallel_threads};
+
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Deterministic RNG shared by the faer tests (same LCG pattern as the
+    /// rest of this module).
+    fn rng(seed: u64) -> impl FnMut() -> f32 {
+        let mut state = seed;
+        move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32 - 0.5
+        }
+    }
+
+    fn fill(rows: usize, cols: usize, seed: u64) -> Vec<f32> {
+        let mut next = rng(seed);
+        (0..rows * cols).map(|_| next()).collect()
+    }
+
+    #[test]
+    fn faer_gate_toggles_without_env() {
+        let _guard = lock();
+        set_faer_gemm_for_test(false);
+        assert!(!super::faer_backend::faer_gemm_enabled());
+        set_faer_gemm_for_test(true);
+        assert!(super::faer_backend::faer_gemm_enabled());
+        set_faer_gemm_for_test(false);
+        assert!(!super::faer_backend::faer_gemm_enabled());
+    }
+
+    /// Shapes cross the fixed block grid and the tail paths in one sweep:
+    /// `m` and `k` are not multiples of `FAER_ROW_BLOCK`, so the nn/nt grids
+    /// carry a remainder block (131 = 128 + 3) and the wgrad grid splits `k`
+    /// into three blocks (128 + 128 + 1), with two batches exercising the
+    /// per-batch boundary handling.
+    #[test]
+    fn faer_batched_gemm_matches_scalar_reference() {
+        let _guard = lock();
+        set_faer_gemm_for_test(true);
+        const _: () = assert!(FAER_ROW_BLOCK == 128);
+        let (batches, m, k, n) = (2usize, 131usize, 257usize, 70usize);
+        let a = fill(batches * m, k, 1);
+        let b_nn = fill(batches * k, n, 2); // nn layout: [batches, k, n]
+        let b_nt = fill(batches * n, k, 3); // nt layout: [batches, n, k]
+        let g = fill(batches * m, n, 4); // wgrad gy: [batches, m, n]
+
+        let mut out_nn = vec![0.0f32; batches * m * n];
+        assert!(batched_nn(&mut out_nn, &a, &b_nn, batches, m, k, n));
+        let mut out_nt = vec![0.0f32; batches * m * n];
+        assert!(batched_nt(&mut out_nt, &a, &b_nt, batches, m, n, k));
+        let mut out_wg = vec![0.0f32; batches * k * n];
+        assert!(batched_wgrad(&mut out_wg, &a, &g, batches, m, k, n));
+
+        for o in 0..batches {
+            for i in 0..m {
+                for j in 0..n {
+                    // nn: out[o, i, j] = sum_l a[o, i, l] * b[o, l, j].
+                    let mut acc = 0.0f64;
+                    for l in 0..k {
+                        acc += f64::from(a[(o * m + i) * k + l])
+                            * f64::from(b_nn[(o * k + l) * n + j]);
+                    }
+                    let got = out_nn[(o * m + i) * n + j];
+                    assert!(
+                        (f64::from(got) - acc).abs() <= 1e-4 + 1e-3 * acc.abs(),
+                        "nn o={o} i={i} j={j}: got={got} want={acc}"
+                    );
+
+                    // nt: out[o, i, j] = sum_l a[o, i, l] * b[o, j, l].
+                    let mut acc = 0.0f64;
+                    for l in 0..k {
+                        acc += f64::from(a[(o * m + i) * k + l])
+                            * f64::from(b_nt[(o * n + j) * k + l]);
+                    }
+                    let got = out_nt[(o * m + i) * n + j];
+                    assert!(
+                        (f64::from(got) - acc).abs() <= 1e-4 + 1e-3 * acc.abs(),
+                        "nt o={o} i={i} j={j}: got={got} want={acc}"
+                    );
+                }
+            }
+            for l in 0..k {
+                for j in 0..n {
+                    // wgrad: out[o, l, j] = sum_i a[o, i, l] * g[o, i, j].
+                    let mut acc = 0.0f64;
+                    for i in 0..m {
+                        acc +=
+                            f64::from(a[(o * m + i) * k + l]) * f64::from(g[(o * m + i) * n + j]);
+                    }
+                    let got = out_wg[(o * k + l) * n + j];
+                    assert!(
+                        (f64::from(got) - acc).abs() <= 1e-4 + 1e-3 * acc.abs(),
+                        "wgrad o={o} l={l} j={j}: got={got} want={acc}"
+                    );
+                }
+            }
+        }
+        set_faer_gemm_for_test(false);
+    }
+
+    /// Binding determinism rule (see `947bc83`): the faer block grid is a
+    /// pure function of the shape and blocks are disjoint single-`Par::Seq`
+    /// calls, so every partition width must produce bit-identical outputs.
+    #[test]
+    fn faer_batched_gemm_bit_identical_across_thread_counts() {
+        let _guard = lock();
+        set_faer_gemm_for_test(true);
+        let (batches, m, k, n) = (2usize, 300usize, 193usize, 89usize);
+        let a = fill(batches * m, k, 5);
+        let b_nn = fill(batches * k, n, 6);
+        let b_nt = fill(batches * n, k, 7);
+        let g = fill(batches * m, n, 8);
+
+        let run = || -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+            let mut out_nn = vec![0.0f32; batches * m * n];
+            assert!(batched_nn(&mut out_nn, &a, &b_nn, batches, m, k, n));
+            let mut out_nt = vec![0.0f32; batches * m * n];
+            assert!(batched_nt(&mut out_nt, &a, &b_nt, batches, m, n, k));
+            let mut out_wg = vec![0.0f32; batches * k * n];
+            assert!(batched_wgrad(&mut out_wg, &a, &g, batches, m, k, n));
+            (out_nn, out_nt, out_wg)
+        };
+
+        let baseline = run();
+        for &threads in &[1usize, 2, 3, 5, 8, 16] {
+            set_forced_parallel_threads(threads);
+            let candidate = run();
+            assert_eq!(
+                candidate.0, baseline.0,
+                "faer nn differs at forced threads={threads}"
+            );
+            assert_eq!(
+                candidate.1, baseline.1,
+                "faer nt differs at threads={threads}"
+            );
+            assert_eq!(
+                candidate.2, baseline.2,
+                "faer wgrad differs at threads={threads}"
+            );
+        }
+        set_forced_parallel_threads(0);
+        let restored = run();
+        assert_eq!(restored.0, baseline.0, "hook restore must return to auto");
+        assert_eq!(restored.1, baseline.1);
+        assert_eq!(restored.2, baseline.2);
+        set_faer_gemm_for_test(false);
     }
 }

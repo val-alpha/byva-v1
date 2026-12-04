@@ -3821,3 +3821,94 @@ mod fused_ce_tests {
         eprintln!("fused A/B: max|dghidden|={max_gh:.3e} max|dgtable|={max_gt:.3e}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// faer GEMM backend E2E test (feature `faer-gemm`; absent from the default
+// build). Serializes on `TEST_HOOK_LOCK` (backend flag) and `THREAD_LOCK`
+// (forced thread width) - lock order THREAD_LOCK then TEST_HOOK_LOCK.
+// ---------------------------------------------------------------------------
+#[cfg(all(test, feature = "faer-gemm"))]
+mod faer_gemm_tests {
+    use super::*;
+    use crate::gemm::set_faer_gemm_backend_for_test;
+    use crate::set_forced_parallel_threads;
+
+    /// faer backend (`BYVA_TRAIN_GEMM_BACKEND=faer` under the `faer-gemm`
+    /// feature): with the backend active, the whole tied-CE forward/backward
+    /// must stay bit-identical for every parallel partition width. The faer
+    /// block grid is a pure function of the shape and each disjoint block is
+    /// one `Par::Seq` call, so the thread partition only decides which
+    /// blocks a task visits.
+    #[test]
+    fn faer_backend_flag_bit_identical_across_thread_counts() {
+        let _thread_guard = super::thread_determinism_tests::THREAD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _flag_guard = crate::TEST_HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        set_faer_gemm_backend_for_test(true);
+        let (n, d, vocab) = (192usize, 64usize, 4096usize);
+        let mut state = 0x2026_1204_FAE5_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32 - 0.5
+        };
+        let hidden: Vec<f32> = (0..n * d).map(|_| next()).collect();
+        let table: Vec<f32> = (0..vocab * d).map(|_| next() * 0.25).collect();
+        let targets: Vec<u32> = (0..n).map(|i| (i * 7 % vocab) as u32).collect();
+
+        let run = || -> (u32, Vec<f32>, Vec<f32>) {
+            let mut graph = Graph::new();
+            let h = graph
+                .leaf(&[n, d], hidden.clone())
+                .unwrap_or_else(|e| panic!("{e}"));
+            let t = graph
+                .leaf(&[vocab, d], table.clone())
+                .unwrap_or_else(|e| panic!("{e}"));
+            let loss = graph
+                .cross_entropy_tied(h, t, &targets)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let loss_value = graph.value(loss).unwrap_or_else(|e| panic!("{e}")).data()[0];
+            graph.backward(loss).unwrap_or_else(|e| panic!("{e}"));
+            let ghidden = graph
+                .grad(h)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .unwrap_or_else(|| panic!("hidden must have a gradient"))
+                .to_vec();
+            let gtable = graph
+                .grad(t)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .unwrap_or_else(|| panic!("table must have a gradient"))
+                .to_vec();
+            (loss_value.to_bits(), ghidden, gtable)
+        };
+
+        let baseline = run();
+        for &threads in &[1usize, 2, 3, 5, 8, 16] {
+            set_forced_parallel_threads(threads);
+            let candidate = run();
+            assert_eq!(
+                candidate.0, baseline.0,
+                "faer loss differs at forced threads={threads}"
+            );
+            assert_eq!(
+                candidate.1, baseline.1,
+                "faer ghidden differs at threads={threads}"
+            );
+            assert_eq!(
+                candidate.2, baseline.2,
+                "faer gtable differs at threads={threads}"
+            );
+        }
+        set_forced_parallel_threads(0);
+        let restored = run();
+        assert_eq!(restored.0, baseline.0, "hook restore must return to auto");
+        assert_eq!(restored.1, baseline.1);
+        assert_eq!(restored.2, baseline.2);
+        // Restore the default (backend off) for the rest of the process.
+        set_faer_gemm_backend_for_test(false);
+    }
+}

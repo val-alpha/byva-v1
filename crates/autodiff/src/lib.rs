@@ -57,6 +57,15 @@ pub fn set_forced_parallel_threads(count: usize) {
     FORCED_PARALLEL_THREADS.store(count, Ordering::Relaxed);
 }
 
+/// Serializing hook for tests that flip process-global experiment flags
+/// (the faer GEMM backend toggle under the `faer-gemm` feature): every such
+/// test holds this mutex while its flag is non-default, so toggles from
+/// different modules cannot interleave (same discipline as `THREAD_LOCK` in
+/// `graph.rs`). Compiled only when its consumers exist.
+#[doc(hidden)]
+#[cfg(all(test, feature = "faer-gemm"))]
+pub(crate) static TEST_HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub use error::AutodiffError;
 pub use graph::{Graph, NodeId};
 pub use optim::{
