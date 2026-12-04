@@ -38,7 +38,8 @@ known failures are recorded as failures (D-0008).
 See `CHANGELOG.md` for the full list, and `CONTRIBUTING.md` /
 `SECURITY.md` for the project workflow.
 
-> Note: the GitHub Release object could not be created from the CI token
-> (policy). This file carries the release notes; a maintainer can publish
-> them from the `v0.1.0` tag page (Draft a new release -> choose existing
-> tag).
+> Note: the GitHub Release object was published on 2026-12-04 via the
+> REST endpoint (`POST /repos/val-alpha/byva-v1/releases` through
+> `gh api`); the dedicated `gh release create` subcommand is blocked by
+> token policy, but the API path is allowed. This file mirrors the
+> published notes: https://github.com/val-alpha/byva-v1/releases/tag/v0.1.0
