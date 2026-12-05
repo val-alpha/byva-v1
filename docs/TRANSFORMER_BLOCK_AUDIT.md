@@ -191,6 +191,88 @@ measurably regresses parity or speed.
   `profile_torch_out.txt`, `profile_torch_ce.py`,
   `profile_torch_ce_out.txt`, `anchor.ckpt`, shards.
 
+## TB3 bundle execution record (2026-12-04, REA methodology)
+
+The preregistered bundle A/B (TB1+TB2+TB3) was executed on branch
+`vibe/tb-bundle-15e4a3` using the three-layer REA methodology (source read,
+component bench with the adopted backend on, standalone variant sweep)
+BEFORE any production change:
+
+**REA-1 (source):** `softmax_avx2::softmax_row` pass 2 iterates one 8-lane
+vector at a time; each vector's six `exp8` FMAs form a ~24-cycle dependency
+chain that is never interleaved, and the f64 sum accumulates one
+`hsum_ps` result per vector. Hypothesis: low ILP; fix = unroll x4 with four
+independent f64 partial sums.
+
+**REA-2 (component bench, faer ON):** with
+`BYVA_TRAIN_GEMM_BACKEND=faer`, the robust ffn_out backward anomaly
+DISAPPEARS (bwd 5.4 ms, symmetric with ffn_in 6.0 ms; the 14-16 ms figure
+was measured on the handwritten default path). The faer dispatch lives in
+the generic batched_nn/nt/wgrad dispatchers, so every f32 call site -
+including the transformer block - already routes through it.
+**Conclusion (evidence: /tmp/block_audit/result_components_faer.txt):
+TB1 and TB2 are already covered by the adopted faer flag; the bundle's
+implementation content is TB3 only.** The A/B therefore compares faer
+(control) vs faer+TB3 (treatment).
+
+**REA-3 (standalone variant sweep, ROWS=1024 x VOCAB=32768 = the production
+per-block CE shape, 4 threads, median of 15 reps x2 runs):**
+
+| Variant | Verification | Run 1 | Run 2 |
+|---|---|---:|---:|
+| A 2-pass 1-wide (production) | ok, deterministic | 6.149 ms | 5.759 ms |
+| **B 2-pass unroll x4, 4 f64 partials, pairwise fold** | ok, deterministic | **5.329 ms** | **5.065 ms** |
+| C single-pass online (preregistered mechanism) | ok, deterministic | 8.451 ms | 7.938 ms |
+| D 2-pass unroll x4, f32-fold sum | DISQUALIFIED (sum rel err 7.9e-4 > 2e-6 gate) | - | - |
+
+Honest preregistration note: the revised-TB3 mechanism recorded above
+(single-pass fusion) measured SLOWER than production (C vs A); the winning
+mechanism is the unroll x4 ILP fix (B), whose max pass keeps the exact
+pure-selection semantics and whose only rounding change is the f64 fold
+order `(s0+s1)+(s2+s3)` - a fixed, thread-independent reduction. B was
+selected BEFORE the production A/B on this evidence.
+
+**Implementation:** flag `BYVA_TRAIN_SOFTMAX_ILP4` (default OFF, atomic +
+OnceLock pattern), `softmax_avx2::softmax_row_ilp4`, routed in
+`ce_softmax_task` on the fast tier only; scalar tier untouched. Tests:
+scalar-reference match (max + stored exponentials bit-identical to the
+1-wide sweep; sum within the REA-3 gate), E2E bit-identity across thread
+counts {1,2,3,5,8,16}, and an A/B arm determinism/closeness test.
+
+**Bundle A/B record** (`training/bench_softmax_ilp4_ab.py`, 5 interleaved
+pairs x 40 steps, TINY protocol, both arms `BYVA_TRAIN_GEMM_BACKEND=faer`,
+treatment adds `BYVA_TRAIN_SOFTMAX_ILP4=1`):
+
+| Arm | p50 | p95 | final loss x5 |
+|---|---:|---:|---|
+| faer (control) | 652.8 ms | 760.9 ms | 3.6071 |
+| faer + ILP4 (treatment) | 635.4 ms | 730.9 ms | 3.6071 |
+
+- p50 ratio treatment/control **0.973** (+17.4 ms/step toward the control),
+  ilp4 won 3/5 pairs with pair 2/4 losses inside the noise band.
+- Parity: **perfect** - worst paired loss diff 0.000e+00 and worst weight
+  diff 0.000e+00 over all 11,571,712 parameters. The f64 fold-order
+  difference (~1e-16 relative) sits far below one f32 ULP, so every f32
+  downstream value (loss, row scales, gradients, AdamW updates) rounds to
+  identical bits: TB3 is numerically a no-op at training precision.
+- Throttle caveat: the control p50 here (652.8 ms) vs the recorded faer
+  616.8 ms - cross-window absolute numbers are not comparable on this box;
+  the decision uses the same-window interleaved ratio only.
+
+**Decision (preregistered rule): NON-WIN** - parity PASS but +2.7% is far
+below the >=10% full-step gate. TB3 stays opt-in
+(`BYVA_TRAIN_SOFTMAX_ILP4=1`), default OFF, exactly like Path P and F1.
+The bundle closes honestly: TB1/TB2 are already realized inside the
+adopted faer backend flag, and TB3's isolated kernel win (-12-13% of the
+sweep, REA-3) shrinks to ~2.7% of the full step in the memory-bound
+trainer. No further tied-CE sweep work is preregistered; the K6 gap
+remains dominated by non-kernel buckets (loader/misc, embed+CE intercept)
+per the corrected decomposition.
+
+Artifacts: `/tmp/sweep_bench/` (`src/main.rs`, `result_run1.txt`,
+`result_run2.txt`) and `/tmp/byva_softmax_ilp4_ab/`
+(`softmax_ilp4_ab_result.json`, per-pair checkpoints) - values recorded
+above survive /tmp resets.
 ## TB4 identification record (2026-12-05, REA methodology)
 
 Per the preregistered TB4 step ("identification first; no kernel work before

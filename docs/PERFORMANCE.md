@@ -966,6 +966,26 @@ max+exp+sum, expected ~50-60 ms/step (~8-10% alone, borderline vs the
 (~100-130 ms/step, ~16-21%) to clear the gate honestly. Full record:
 `docs/TRANSFORMER_BLOCK_AUDIT.md`.
 
+## Trainer probe: softmax ILP4 sweep A/B (D-0022 TB3 bundle) - NON-WIN, TB3 opt-in (2026-12-04)
+
+Transformer-block-audit bundle execution (full record in
+`docs/TRANSFORMER_BLOCK_AUDIT.md`). REA methodology selected the sweep
+variant (2-pass unroll x4, four independent f64 partial sums folded
+pairwise; the preregistered single-pass online variant measured slower and
+the f32-fold variant failed the accuracy gate) BEFORE the A/B: -12-13% on
+the standalone sweep kernel (1024x32768 rows, 4 threads).
+
+End-to-end A/B (5 interleaved pairs x 40 steps, TINY protocol, both arms on
+the adopted faer backend): control p50 652.8 ms vs treatment 635.4 ms -
+ratio 0.973, below the preregistered >=10% win gate. Parity is PERFECT
+(0.000e+00 loss and weight diffs across 11,571,712 params): the f64
+fold-order change sits far below one f32 ULP, so training is bit-identical.
+
+**Decision: NON-WIN, TB3 stays opt-in** via `BYVA_TRAIN_SOFTMAX_ILP4=1`
+(default OFF; flag off keeps the f32 path bit-identical). TB1/TB2 are
+verified already covered by the adopted faer GEMM flag (component bench
+evidence), so the audit's optimization paths are fully dispositioned:
+TB1/TB2 adopted via faer, TB3 opt-in non-win, TB4/TB5 unpreregistered.
 ## Trainer audit: TB4 loader/bookkeeping bucket attributed (~35 ms/step, 2026-12-05)
 
 Per-step trainer shell measured at production shapes (full record in
