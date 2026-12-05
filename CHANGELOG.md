@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- TB3 softmax ILP4 sweep (transformer-block-audit bundle, 2026-12-04):
+  opt-in flag `BYVA_TRAIN_SOFTMAX_ILP4=1` routes the fast tied-CE forward
+  sweep through a 2-pass unroll-x4 kernel with four independent f64 partial
+  sums folded pairwise (max pass bit-identical; only the f64 fold order
+  changes). REA variant sweep selected it BEFORE the A/B (-12-13% standalone;
+  the preregistered single-pass online variant measured slower and the
+  f32-fold variant failed the accuracy gate). End-to-end A/B vs the adopted
+  faer backend: ratio 0.973 p50 with PERFECT parity (0.000e+00 loss and
+  weight diffs, 11,571,712 params) - NON-WIN per the preregistered rule,
+  flag stays default-OFF; TB1/TB2 verified already covered by the faer
+  backend flag. See `docs/TRANSFORMER_BLOCK_AUDIT.md` and
+  `training/bench_softmax_ilp4_ab.py`.
 - Transformer block audit (measurement-only, 2026-12-04): corrected step
   decomposition via slope method on the production graph (block ~70-100
   ms/step vs PyTorch 56.5 ms; embed+tied-CE intercept ~340-360 ms is the

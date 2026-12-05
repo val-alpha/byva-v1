@@ -256,6 +256,27 @@ fn fused_ce_enabled() -> bool {
     FUSED_CE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Softmax ILP unroll experiment gate (D-0022 TB3, transformer-block audit
+/// bundle A/B, `docs/TRANSFORMER_BLOCK_AUDIT.md`): `BYVA_TRAIN_SOFTMAX_ILP4=1`
+/// routes the fast tied-CE forward sweep through `softmax_row_ilp4`, which
+/// unrolls the exponential/sum pass x4 with four independent f64 partial sums
+/// folded pairwise `(s0+s1)+(s2+s3)`. The max pass keeps the exact same
+/// pure-selection semantics (max is order-independent), so only the f64
+/// summation order changes. Default OFF, which keeps the f32 path
+/// bit-identical. The flag is a plain atomic so unit tests can toggle it
+/// without process-env races (same pattern as [`BF16_PROBS`]).
+static SOFTMAX_ILP4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SOFTMAX_ILP4_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn softmax_ilp4_enabled() -> bool {
+    SOFTMAX_ILP4_INIT.get_or_init(|| {
+        if std::env::var("BYVA_TRAIN_SOFTMAX_ILP4").ok().as_deref() == Some("1") {
+            SOFTMAX_ILP4.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    SOFTMAX_ILP4.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Round one f32 to the nearest f32 value that is exactly representable in
 /// bf16 (round-to-nearest-even on the dropped 16 bits). NaN/Inf propagate
 /// through the bit truncation unchanged in practice (probs are finite, but
@@ -473,7 +494,11 @@ fn ce_softmax_task(
         let (max, mut sum) = if fast {
             // Safety: `fast` is only set when `fma_enabled()` probed
             // `avx2` and `fma`.
-            unsafe { softmax_avx2::softmax_row(slot) }
+            if softmax_ilp4_enabled() {
+                unsafe { softmax_avx2::softmax_row_ilp4(slot) }
+            } else {
+                unsafe { softmax_avx2::softmax_row(slot) }
+            }
         } else {
             let mut max = f32::NEG_INFINITY;
             for &l in slot.iter() {
@@ -2136,6 +2161,80 @@ mod softmax_avx2 {
                 *v = e;
                 sum += f64::from(e);
             }
+            (max, sum)
+        }
+    }
+
+    /// TB3 variant (flag `BYVA_TRAIN_SOFTMAX_ILP4`, default OFF): same
+    /// contract as [`softmax_row`], but the exponential/sum pass is unrolled
+    /// x4 so the four exp8 FMA chains overlap (the 1-wide form serializes on
+    /// one ~24-cycle FMA dependency chain per vector). The four f64 partial
+    /// sums fold pairwise `(s0+s1)+(s2+s3)` - a fixed, thread-independent
+    /// reduction order, so results stay bit-identical across thread counts.
+    /// The max pass is the same pure selection (max is order-independent and
+    /// exact), so `max` is bit-identical to [`softmax_row`]; only the f64
+    /// summation order differs (parity-gated via the flag's A/B).
+    ///
+    /// Safety: the process probe must have confirmed `avx2` and `fma`.
+    pub(super) unsafe fn softmax_row_ilp4(slot: &mut [f32]) -> (f32, f64) {
+        // Safety: guaranteed by the caller contract.
+        unsafe {
+            let len = slot.len();
+            let vec_end = len - len % 8;
+            let mut maxv = _mm256_set1_ps(f32::NEG_INFINITY);
+            let mut i = 0;
+            while i + 32 <= vec_end {
+                maxv = _mm256_max_ps(maxv, _mm256_loadu_ps(slot.as_ptr().add(i)));
+                maxv = _mm256_max_ps(maxv, _mm256_loadu_ps(slot.as_ptr().add(i + 8)));
+                maxv = _mm256_max_ps(maxv, _mm256_loadu_ps(slot.as_ptr().add(i + 16)));
+                maxv = _mm256_max_ps(maxv, _mm256_loadu_ps(slot.as_ptr().add(i + 24)));
+                i += 32;
+            }
+            while i < vec_end {
+                maxv = _mm256_max_ps(maxv, _mm256_loadu_ps(slot.as_ptr().add(i)));
+                i += 8;
+            }
+            let mut max = hmax_ps(maxv);
+            for &v in &slot[vec_end..] {
+                if v > max {
+                    max = v;
+                }
+            }
+            let vmax = _mm256_set1_ps(max);
+            let ptr = slot.as_mut_ptr();
+            let mut s0 = 0.0f64;
+            let mut s1 = 0.0f64;
+            let mut s2 = 0.0f64;
+            let mut s3 = 0.0f64;
+            i = 0;
+            while i + 32 <= vec_end {
+                let v0 = exp8(_mm256_sub_ps(_mm256_loadu_ps(ptr.add(i)), vmax));
+                let v1 = exp8(_mm256_sub_ps(_mm256_loadu_ps(ptr.add(i + 8)), vmax));
+                let v2 = exp8(_mm256_sub_ps(_mm256_loadu_ps(ptr.add(i + 16)), vmax));
+                let v3 = exp8(_mm256_sub_ps(_mm256_loadu_ps(ptr.add(i + 24)), vmax));
+                _mm256_storeu_ps(ptr.add(i), v0);
+                _mm256_storeu_ps(ptr.add(i + 8), v1);
+                _mm256_storeu_ps(ptr.add(i + 16), v2);
+                _mm256_storeu_ps(ptr.add(i + 24), v3);
+                s0 += f64::from(hsum_ps(v0));
+                s1 += f64::from(hsum_ps(v1));
+                s2 += f64::from(hsum_ps(v2));
+                s3 += f64::from(hsum_ps(v3));
+                i += 32;
+            }
+            while i < vec_end {
+                let ve = exp8(_mm256_sub_ps(_mm256_loadu_ps(ptr.add(i)), vmax));
+                _mm256_storeu_ps(ptr.add(i), ve);
+                s0 += f64::from(hsum_ps(ve));
+                i += 8;
+            }
+            for v in &mut slot[vec_end..] {
+                let e = f32::exp(*v - max);
+                *v = e;
+                s0 += f64::from(e);
+            }
+            // Fixed pairwise fold: deterministic and thread-independent.
+            let sum = (s0 + s1) + (s2 + s3);
             (max, sum)
         }
     }
@@ -3819,6 +3918,251 @@ mod fused_ce_tests {
             );
         }
         eprintln!("fused A/B: max|dghidden|={max_gh:.3e} max|dgtable|={max_gt:.3e}");
+    }
+}
+
+#[cfg(test)]
+mod softmax_ilp4_tests {
+    use super::*;
+    use crate::set_forced_parallel_threads;
+
+    /// TB3 kernel test (flag `BYVA_TRAIN_SOFTMAX_ILP4`, default OFF):
+    /// `softmax_row_ilp4` must keep `max` and every stored exponential
+    /// bit-identical to `softmax_row` - the max pass is a pure selection
+    /// (order-independent) and the per-vector exp/store sequence is
+    /// unchanged - while the f64 sum (4 partials folded pairwise) must stay
+    /// within f64-rounding distance of an exact scalar reference computed
+    /// from the original logits. Shapes cover a sub-vector tail, a single
+    /// vector, and full unrolled strides. Gate matches the REA-3 standalone
+    /// sweep bench (max abs < 1e-5, sum rel < 2e-6).
+    #[test]
+    fn softmax_row_ilp4_matches_reference_and_legacy_exponentials() {
+        let mut state = 0x2026_1204_1DB4_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32 - 0.5
+        };
+        for &len in &[7usize, 8, 24, 1000, 4096, 32771] {
+            let data: Vec<f32> = (0..len).map(|_| next() * 12.0).collect();
+            let mut a = data.clone();
+            let mut b = data.clone();
+            // Safety: test process probed avx2/fma via `fma_enabled()`.
+            let (max_a, sum_a) = unsafe { softmax_avx2::softmax_row(&mut a) };
+            let (max_b, sum_b) = unsafe { softmax_avx2::softmax_row_ilp4(&mut b) };
+            assert_eq!(
+                max_a.to_bits(),
+                max_b.to_bits(),
+                "max must be bit-identical (pure selection), len={len}"
+            );
+            assert!(
+                a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "stored exponentials must be bit-identical, len={len}"
+            );
+            // Exact scalar reference from the ORIGINAL logits.
+            let mut ref_max = f32::NEG_INFINITY;
+            for &v in &data {
+                if v > ref_max {
+                    ref_max = v;
+                }
+            }
+            let mut ref_sum = 0.0f64;
+            for &v in &data {
+                ref_sum += f64::from(f32::exp(v - ref_max));
+            }
+            assert!(
+                (max_b - ref_max).abs() < 1e-5,
+                "max deviates from reference, len={len}"
+            );
+            let rel = ((sum_b - ref_sum) / ref_sum).abs();
+            let rel_a = ((sum_a - ref_sum) / ref_sum).abs();
+            assert!(
+                rel < 2e-6 && rel_a < 2e-6,
+                "sum rel err ilp4={rel:.2e} legacy={rel_a:.2e} exceeds gate, len={len}"
+            );
+        }
+    }
+
+    /// TB3 (flag `BYVA_TRAIN_SOFTMAX_ILP4=1`): with the flag on, the whole
+    /// tied-CE forward/backward must stay bit-identical for every parallel
+    /// partition width. The ILP4 sweep computes each row sequentially with a
+    /// thread-independent pairwise fold, so the partition only decides which
+    /// rows a task visits. Same process-global lock as the other flag tests
+    /// (this test toggles `SOFTMAX_ILP4` while they force thread widths).
+    #[test]
+    fn ce_ilp4_flag_bit_identical_across_thread_counts() {
+        let _guard = super::thread_determinism_tests::THREAD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        SOFTMAX_ILP4.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (n, d, vocab) = (192usize, 64usize, 4096usize);
+        let mut state = 0x2026_1204_1DB4_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32 - 0.5
+        };
+        let hidden: Vec<f32> = (0..n * d).map(|_| next()).collect();
+        let table: Vec<f32> = (0..vocab * d).map(|_| next() * 0.25).collect();
+        let targets: Vec<u32> = (0..n).map(|i| (i * 7 % vocab) as u32).collect();
+
+        let run = || -> (u32, Vec<f32>, Vec<f32>) {
+            let mut graph = Graph::new();
+            let h = graph
+                .leaf(&[n, d], hidden.clone())
+                .unwrap_or_else(|e| panic!("{e}"));
+            let t = graph
+                .leaf(&[vocab, d], table.clone())
+                .unwrap_or_else(|e| panic!("{e}"));
+            let loss = graph
+                .cross_entropy_tied(h, t, &targets)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let loss_value = graph.value(loss).unwrap_or_else(|e| panic!("{e}")).data()[0];
+            graph.backward(loss).unwrap_or_else(|e| panic!("{e}"));
+            let ghidden = graph
+                .grad(h)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .unwrap_or_else(|| panic!("hidden must have a gradient"))
+                .to_vec();
+            let gtable = graph
+                .grad(t)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .unwrap_or_else(|| panic!("table must have a gradient"))
+                .to_vec();
+            (loss_value.to_bits(), ghidden, gtable)
+        };
+
+        let baseline = run();
+        for &threads in &[1usize, 2, 3, 5, 8, 16] {
+            set_forced_parallel_threads(threads);
+            let candidate = run();
+            assert_eq!(
+                candidate.0, baseline.0,
+                "ilp4 loss differs at forced threads={threads}"
+            );
+            assert_eq!(
+                candidate.1, baseline.1,
+                "ilp4 ghidden differs at threads={threads}"
+            );
+            assert_eq!(
+                candidate.2, baseline.2,
+                "ilp4 gtable differs at threads={threads}"
+            );
+        }
+        set_forced_parallel_threads(0);
+        let restored = run();
+        assert_eq!(restored.0, baseline.0, "hook restore must return to auto");
+        assert_eq!(restored.1, baseline.1);
+        assert_eq!(restored.2, baseline.2);
+        // Restore the default (flag off) for the rest of the process.
+        SOFTMAX_ILP4.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// TB3 A/B on one cross-entropy node: the ILP4 arm (flag on) must be
+    /// deterministic within the arm, keep the forward statistics effectively
+    /// untouched (max is bit-identical; only the f64 sum fold order
+    /// changes), and stay close to the legacy 1-wide arm. The exact
+    /// deviation is RECORDED (printed); the loose bound only catches gross
+    /// breakage - parity against the trainer reference is governed by the
+    /// harness gates (loss 5e-3 / weights 1e-3, see
+    /// docs/TRANSFORMER_BLOCK_AUDIT.md).
+    #[test]
+    fn ce_ilp4_arm_deterministic_and_close_to_legacy() {
+        let _guard = super::thread_determinism_tests::THREAD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (n, d, vocab) = (192usize, 64usize, 4096usize);
+        let mut state = 0x2026_1204_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32 - 0.5
+        };
+        let hidden: Vec<f32> = (0..n * d).map(|_| next()).collect();
+        let table: Vec<f32> = (0..vocab * d).map(|_| next() * 0.25).collect();
+        let targets: Vec<u32> = (0..n).map(|i| (i * 7 % vocab) as u32).collect();
+
+        let run = |ilp4: bool| -> (f32, Vec<f32>, Vec<f32>) {
+            SOFTMAX_ILP4.store(ilp4, std::sync::atomic::Ordering::Relaxed);
+            let mut graph = Graph::new();
+            let h = graph
+                .leaf(&[n, d], hidden.clone())
+                .unwrap_or_else(|e| panic!("{e}"));
+            let t = graph
+                .leaf(&[vocab, d], table.clone())
+                .unwrap_or_else(|e| panic!("{e}"));
+            let loss = graph
+                .cross_entropy_tied(h, t, &targets)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let loss_value = graph.value(loss).unwrap_or_else(|e| panic!("{e}")).data()[0];
+            graph.backward(loss).unwrap_or_else(|e| panic!("{e}"));
+            let ghidden = graph
+                .grad(h)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .unwrap_or_else(|| panic!("hidden must have a gradient"))
+                .to_vec();
+            let gtable = graph
+                .grad(t)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .unwrap_or_else(|| panic!("table must have a gradient"))
+                .to_vec();
+            (loss_value, ghidden, gtable)
+        };
+
+        // Legacy arm twice: bit-identical (flag off must stay untouched).
+        let (loss_a1, gh_a1, gt_a1) = run(false);
+        let (loss_a2, gh_a2, gt_a2) = run(false);
+        assert_eq!(loss_a1.to_bits(), loss_a2.to_bits());
+        assert_eq!(gh_a1, gh_a2);
+        assert_eq!(gt_a1, gt_a2);
+
+        // ILP4 arm twice: bit-identical within the arm (deterministic).
+        let (loss_b1, gh_b1, gt_b1) = run(true);
+        let (loss_b2, gh_b2, gt_b2) = run(true);
+        assert_eq!(loss_b1.to_bits(), loss_b2.to_bits());
+        assert_eq!(gh_b1, gh_b2);
+        assert_eq!(gt_b1, gt_b2);
+
+        // Restore the default (flag off) for the rest of the process.
+        SOFTMAX_ILP4.store(false, std::sync::atomic::Ordering::Relaxed);
+
+        // Forward statistics are near-identical: max is bit-identical and
+        // only the f64 sum fold order differs, so the loss moves by f64
+        // rounding of one ln() only.
+        let dloss = (loss_a1 - loss_b1).abs();
+        assert!(
+            dloss < 1e-9,
+            "loss deviates more than one ln rounding: {dloss:.3e}"
+        );
+
+        // Arm B deviation from arm A: finite and small (f64 fold order only,
+        // propagated through one scalar row-scale per row).
+        let mut max_gh = 0.0f32;
+        for (index, (a, b)) in gh_b1.iter().zip(&gh_a1).enumerate() {
+            assert!(b.is_finite());
+            let diff = (a - b).abs();
+            max_gh = max_gh.max(diff);
+            assert!(
+                diff <= 1e-4 + 1e-2 * a.abs(),
+                "ghidden[{index}] deviates: legacy={a} ilp4={b}"
+            );
+        }
+        let mut max_gt = 0.0f32;
+        for (index, (a, b)) in gt_b1.iter().zip(&gt_a1).enumerate() {
+            assert!(b.is_finite());
+            let diff = (a - b).abs();
+            max_gt = max_gt.max(diff);
+            assert!(
+                diff <= 1e-4 + 1e-2 * a.abs(),
+                "gtable[{index}] deviates: legacy={a} ilp4={b}"
+            );
+        }
+        eprintln!(
+            "ilp4 A/B: |dloss|={dloss:.3e} max|dghidden|={max_gh:.3e} max|dgtable|={max_gt:.3e}"
+        );
     }
 }
 
