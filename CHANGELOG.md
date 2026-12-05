@@ -21,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   flag stays default-OFF; TB1/TB2 verified already covered by the faer
   backend flag. See `docs/TRANSFORMER_BLOCK_AUDIT.md` and
   `training/bench_softmax_ilp4_ab.py`.
+- TB4 loader/bookkeeping attribution (measurement-only, 2026-12-05):
+  per-step trainer shell measured at production shapes - the bucket is
+  concrete memcpy/free work (~35 ms/step: 46 MB whole-parameter leaf copy
+  ~14 ms, graph drop cycle ~17.6 ms, flat grads copy ~3.5 ms), not shard
+  decode (the corpus is preloaded). Persistent-arena fix preregistered as
+  a candidate (~5%, below the 10% gate alone) and NOT executed. See
+  `docs/TRANSFORMER_BLOCK_AUDIT.md`.
 - Transformer block audit (measurement-only, 2026-12-04): corrected step
   decomposition via slope method on the production graph (block ~70-100
   ms/step vs PyTorch 56.5 ms; embed+tied-CE intercept ~340-360 ms is the

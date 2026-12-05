@@ -273,3 +273,57 @@ Artifacts: `/tmp/sweep_bench/` (`src/main.rs`, `result_run1.txt`,
 `result_run2.txt`) and `/tmp/byva_softmax_ilp4_ab/`
 (`softmax_ilp4_ab_result.json`, per-pair checkpoints) - values recorded
 above survive /tmp resets.
+## TB4 identification record (2026-12-05, REA methodology)
+
+Per the preregistered TB4 step ("identification first; no kernel work before
+the bucket is attributed"), the loader/bookkeeping bucket was attributed by
+reading the production `Trainer::train_step` shell and micro-benching every
+non-model item at the exact TINY production shapes (36 specs, 11,571,712
+params = 46.3 MB f32; median of 25 reps, 2 runs; faer backend active).
+Context: this follows the TB3 bundle execution (PR #24) which proved TB1/TB2
+are covered by the adopted faer backend flag and closed TB3 as an opt-in
+non-win.
+
+**REA-1 (source):** the per-step shell outside forward/backward/optimizer
+does: batch assembly (copy 1024 u32 x2 from the preloaded dataset - the
+corpus is NOT decoded per step), `Graph::new()` (fresh single-use graph per
+step), `leaves()` which copies the ENTIRE flat parameter vector into fresh
+per-spec leaf allocations (`params[span].to_vec()`), a fresh zeroed 46 MB
+`grads` vector, a per-spec gradient copy back out of the graph, and the
+graph drop (tape + leaf storages + probability cache freed).
+
+**REA-2 (measured, ms/step):**
+
+| Item | Run 1 | Run 2 |
+|---|---:|---:|
+| `Graph::new()` | ~0.000 | ~0.000 |
+| `leaves()` - params copy 46 MB + leaf build | 14.7 | 13.7 |
+| `grads` alloc+zero 46 MB | ~0.002 | ~0.002 |
+| `grads` per-spec copy 46 MB | 3.5 | 3.4 |
+| graph drop (tape + leaves + probs freed) | 17.6 | 17.6 |
+| batch assembly copy | ~0.000 | ~0.000 |
+| AdamW step (cross-check) | 7.1 | 7.4 |
+
+AdamW reproduces the recorded 7.6 ms figure (same-window sanity check).
+
+**Attribution:** the concrete bookkeeping work sums to **~35 ms/step
+(leaves copy ~14 + graph drop ~17.6 + grads copy ~3.5)** - about 5.4% of
+the faer step. The preregistered "~80 ms" figure was a legacy-basis
+subtraction residual with wide uncertainty; the directly attributable
+concrete work is ~35 ms, and the remainder sits inside that subtraction
+artifact plus allocator interleaving effects in the live loop (freeing
+46 MB chunks while other buffers are resident). Honest boundary:
+micro-bench items were timed in isolation; in-loop allocator behavior may
+shift a few ms either way.
+
+**Candidate fix (NOT executed, per preregistration):** a persistent
+parameter arena / reusable leaf storage plus a preallocated flat grads
+buffer written in place would remove the 46 MB copy, the 46 MB zero-alloc
+free cycle, and most of the drop cost. Expected recovery ~30 ms/step
+(~5%) - **below the 10% gate alone**; it would need to ride another branch
+or combine with a future path under the same A/B rule. Decision left to
+the user; no kernel work done.
+
+Artifacts: `/tmp/block_audit/src/main.rs` mode `tb4`,
+`result_tb4.txt`, `result_tb4_run2.txt` - values recorded above survive
+/tmp resets.

@@ -986,3 +986,14 @@ fold-order change sits far below one f32 ULP, so training is bit-identical.
 verified already covered by the adopted faer GEMM flag (component bench
 evidence), so the audit's optimization paths are fully dispositioned:
 TB1/TB2 adopted via faer, TB3 opt-in non-win, TB4/TB5 unpreregistered.
+## Trainer audit: TB4 loader/bookkeeping bucket attributed (~35 ms/step, 2026-12-05)
+
+Per-step trainer shell measured at production shapes (full record in
+`docs/TRANSFORMER_BLOCK_AUDIT.md`): the corpus is NOT decoded per step
+(preloaded); the concrete per-step bookkeeping is the whole-parameter leaf
+copy (46 MB, ~14 ms), the graph drop/free cycle (~17.6 ms), and the flat
+gradient copy (~3.5 ms) - ~35 ms/step total (~5.4% of the faer step). The
+preregistered "~80 ms" bucket was a subtraction-residual estimate; the
+attributed concrete work is ~35 ms. A persistent-arena fix is preregistered
+as a candidate (~5% expected, below the 10% gate alone) and was NOT
+executed - identification only, decision open.
