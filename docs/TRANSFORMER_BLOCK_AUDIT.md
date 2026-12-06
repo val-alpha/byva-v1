@@ -327,3 +327,120 @@ the user; no kernel work done.
 Artifacts: `/tmp/block_audit/src/main.rs` mode `tb4`,
 `result_tb4.txt`, `result_tb4_run2.txt` - values recorded above survive
 /tmp resets.
+
+## TB4+TB5 combined execution - preregistration (2026-12-06, recorded BEFORE any measurement)
+
+User-directed combined execution of the two open audit candidates on one
+branch (`vibe/tb4-tb5-arena-15e4a3`, base `byva/implementation` @ `7c1b1b4`):
+
+- **TB4 (bookkeeping):** persistent leaf-buffer reuse + a persistent flat
+  grads buffer written in place in `Trainer::train_step`, flag
+  `BYVA_TRAIN_GRAPH_ARENA=1`, default OFF. Reuses the per-spec leaf
+  allocations across steps and removes the per-step zero-alloc/free cycle of
+  the 46 MB grads buffer. The params-to-leaf copy itself is NOT removable
+  without an ownership refactor (Tensor owns its storage); the copy remains
+  but lands in warm reused buffers.
+- **TB5 (LayerNorm):** AVX2 kernel pair for LayerNorm forward (2 passes:
+  fused moment pass + vectorized normalize) and backward (3 passes: fused
+  moment pass + fused gradient-stats pass + vectorized apply), flag
+  `BYVA_TRAIN_LN_AVX2=1`, default OFF. f64 accumulation with fixed 4-lane
+  folds; the row partition for dgain/dbias partials is a fixed 16-row block
+  grid (pure function of `n`), reduced in fixed block order, so results are
+  independent of thread count. Numeric deltas vs the scalar path: the
+  variance uses the one-pass identity `E[x^2] - mean^2` (clamped at 0)
+  instead of the two-pass form, and the f64 sums use fixed lane folds - f64
+  noise ~1e-16 relative, far below one f32 ULP; NOT claimed bit-identical.
+
+Honest scope correction to the TB4 record above: the preregistered
+"remove the 46 MB copy" is NOT achievable in this pass (ownership
+constraint); the arena reuses allocations instead. Expected recovery is
+therefore revised down: TB4 ~1.5-3% (alloc/free + page-fault churn of
+~50 MB/step), TB5 ~1-2% (measured 14 ms/step on the 4-CPU record box).
+Combined expectation ~3-5% - below the 10% single-path gate.
+
+**A/B decision rule (preregistered):** arms are interleaved 5 pairs x 40
+steps at the TINY protocol (`training/bench_tb45_ab.py`), control =
+`BYVA_TRAIN_GEMM_BACKEND=faer` (adopted opt-in state), treatment = control
++ `BYVA_TRAIN_GRAPH_ARENA=1` + `BYVA_TRAIN_LN_AVX2=1`.
+
+1. parity PASS (paired loss diff <= 5e-3, weight diff <= 1e-3 over the full
+   param vector) AND p50 improvement >= 3% -> ADOPT as opt-in (defaults stay
+   OFF; the 3% bar is the user-directed combined-work bar, declared before
+   measurement; the 10% bar remains the gate for any default-flip
+   discussion).
+2. parity PASS but < 3% -> NON-WIN, flags remain available opt-in.
+3. parity FAIL -> stop, flags stay OFF, record and do not adopt.
+
+**Determinism gates (independent of the A/B):** (a) arena path must be
+bit-identical to the legacy path (same seed, loss history and final params
+exactly equal) because it changes no arithmetic; (b) the LN AVX2 arm must be
+bit-identical to itself across forced thread counts {1,2,3,5,8,16}; (c) the
+full gate suite (fmt, clippy -D warnings, workspace tests release, doc,
+python unittest) must pass twice (run 1 and run 2) before delivery.
+
+Every result below is recorded after both verification passes complete.
+
+## TB4+TB5 combined execution record - ADOPT opt-in (2026-12-06)
+
+Executed per the preregistration above (branch
+`vibe/tb4-tb5-arena-15e4a3`, base `byva/implementation` @ `7c1b1b4`).
+
+**Implementation:**
+- TB4 (`BYVA_TRAIN_GRAPH_ARENA=1`, default OFF): `Trainer::train_step` keeps
+  per-spec leaf buffers (returned from the graph via the new
+  `Graph::take_leaf_data`, refilled from `params` with clear+extend into
+  warm capacity) and a persistent flat grads buffer written in place; specs
+  whose leaf produced no gradient are re-zeroed explicitly, matching the
+  legacy zero-alloc semantics. The params-to-leaf copy remains (ownership
+  constraint, declared in the preregistration).
+- TB5 (`BYVA_TRAIN_LN_AVX2=1`, default OFF): new `byva_autodiff::ln_avx2`
+  kernel pair - LayerNorm forward 2 passes (fused moments + vectorized
+  normalize) and backward 3 passes (fused moments + fused gradient stats +
+  vectorized apply), f64 accumulation with fixed 4-lane folds, fixed
+  16-row-block partition reduced in fixed block order (thread-count
+  independent), no FMA on the per-element paths.
+
+**Determinism gates (all PASS):**
+- Arena bit-identity, toy scale: unit test
+  `graph_arena_path_is_bit_identical_to_legacy` - loss history and final
+  params exactly equal over a full 6-step run.
+- Arena bit-identity, production scale: 40-step TINY-protocol run
+  (d256/L4, 11,571,712 params, faer ON) - `cmp` of the two checkpoints:
+  BIT-IDENTICAL.
+- LN AVX2 scalar-reference parity: max abs diff <= 2e-6 across 11 shapes
+  (n from 1 to 35, d from 1 to 256), forward output, gx, and dgain.
+- LN AVX2 thread determinism: bit-identical across forced thread counts
+  {1,2,3,5,8,16} (forward output, gx, dgain).
+- Full gate suite PASS twice (run 1 and run 2): fmt, clippy -D warnings,
+  workspace tests release (39 suites, 273 tests, 0 failed - +4 new tests
+  over the 269 baseline), cargo doc, python unittest 84 OK / 18 skip
+  (torch absent in this sandbox, environment skip).
+
+**A/B (interleaved 5 pairs x 40 steps, TINY protocol; control = faer,
+treatment = faer + both TB flags; `training/bench_tb45_ab.py`):**
+
+| Window | control p50 | treatment p50 | ratio | delta |
+|---|---|---|---|---|
+| run 1 | 618.8 ms | 587.5 ms | **0.949** | +31.3 ms/step |
+| run 2 | 616.7 ms | 582.0 ms | **0.944** | +34.8 ms/step |
+
+Parity (identical worst diffs in both windows, evidence of a deterministic
+treatment arm): max abs loss diff **5.200e-06** (gate 5e-3), max abs weight
+diff **4.809e-06** over 11,571,712 params (gate 1e-3); final loss 3.6071 in
+every run of both arms.
+
+**Decision (preregistered rule 1): ADOPT as OPT-IN.** Both windows clear
+the 3% bar (5.1% and 5.6%); defaults stay OFF; the 10% bar for any
+default-flip discussion remains unmet. The recovery magnitude (+31-35
+ms/step) lands right on the TB4 attribution estimate (~30 ms of the ~35 ms
+bookkeeping bucket) plus the TB5 LN share - the attribution measurement is
+confirmed by execution.
+
+Artifacts: `/tmp/byva_tb45_ab/run1/tb45_ab_result.json`,
+`/tmp/byva_tb45_ab/run2/tb45_ab_result.json`,
+`/tmp/byva_tb45_ab/arena_only/` (bit-identity checkpoints + logs). Values
+recorded above survive /tmp resets.
+
+Backlog: the 46 MB params-to-leaf copy needs a Tensor-ownership refactor to
+remove; the graph drop cycle (~17.6 ms) needs op-level buffer pooling; both
+remain open, below the single-path gate. K6 (>= 2x PyTorch) unchanged.

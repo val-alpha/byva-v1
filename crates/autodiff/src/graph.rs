@@ -277,6 +277,24 @@ fn softmax_ilp4_enabled() -> bool {
     SOFTMAX_ILP4.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Routes the LayerNorm forward and backward through the AVX2 kernel pair in
+/// [`crate::ln_avx2`] (TB5): forward 2 passes, backward 3 passes, fixed
+/// 16-row-block partition with fixed-order f64 folds. Default OFF, which
+/// keeps the scalar f64 reference path bit-for-bit. The flag is a plain
+/// atomic so unit tests can toggle it without process-env races (same
+/// pattern as [`SOFTMAX_ILP4`]).
+static LN_AVX2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LN_AVX2_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn ln_avx2_fast() -> bool {
+    LN_AVX2_INIT.get_or_init(|| {
+        if std::env::var("BYVA_TRAIN_LN_AVX2").ok().as_deref() == Some("1") {
+            LN_AVX2.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    LN_AVX2.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Round one f32 to the nearest f32 value that is exactly representable in
 /// bf16 (round-to-nearest-even on the dropped 16 bits). NaN/Inf propagate
 /// through the bit truncation unchanged in practice (probs are finite, but
@@ -893,6 +911,23 @@ impl Graph {
         }))
     }
 
+    /// Moves a leaf node's value buffer back out (arena reuse, TB4): the
+    /// node is left with an empty `[0]` tensor and must not be read or
+    /// differentiated afterwards. Returns `None` for non-leaf nodes.
+    pub fn take_leaf_data(&mut self, id: NodeId) -> Result<Option<Vec<f32>>, AutodiffError> {
+        let node = self
+            .nodes
+            .get_mut(id.index())
+            .ok_or(AutodiffError::UnknownNode { index: id.index() })?;
+        if !matches!(node.op, Op::Leaf) {
+            return Ok(None);
+        }
+        let empty = Tensor::zeros(&[0])
+            .unwrap_or_else(|_| Tensor::from_vec(&[], Vec::new()).expect("empty tensor is valid"));
+        let value = std::mem::replace(&mut node.value, empty);
+        Ok(Some(value.into_inner()))
+    }
+
     /// 2-D matrix product `a [m, k] x b [k, n] -> [m, n]`, f64 accumulation.
     pub fn matmul(&mut self, a: NodeId, b: NodeId) -> Result<NodeId, AutodiffError> {
         let (a_shape, b_shape) = self.two_shapes(a, b)?;
@@ -1306,6 +1341,13 @@ impl Graph {
         let gain_data = self.data(gain)?;
         let bias_data = self.data(bias)?;
         let mut out = vec![0.0f32; n * d];
+        #[cfg(target_arch = "x86_64")]
+        if ln_avx2_fast() && simd_enabled() {
+            crate::ln_avx2::layer_norm_forward(
+                &x_data, &gain_data, &bias_data, n, d, eps, &mut out,
+            );
+            return self.push_output(Op::LayerNorm { eps }, vec![x, gain, bias], &x_shape, out);
+        }
         for i in 0..n {
             let row = &x_data[i * d..(i + 1) * d];
             let mean = row.iter().map(|&v| f64::from(v)).sum::<f64>() / d as f64;
@@ -1653,6 +1695,15 @@ impl Graph {
                 let x_shape = self.shape(inputs[0])?;
                 let (n, d) = (x_shape[0], x_shape[1]);
                 let mut gx = vec![0.0f32; n * d];
+                #[cfg(target_arch = "x86_64")]
+                if ln_avx2_fast() && simd_enabled() {
+                    let (dgain, dbias) =
+                        crate::ln_avx2::layer_norm_backward(&x, &gy, &gain, n, d, eps, &mut gx);
+                    self.acc_move(inputs[0], gx)?;
+                    self.acc_move(inputs[1], dgain)?;
+                    self.acc_move(inputs[2], dbias)?;
+                    return Ok(());
+                }
                 let mut dgain = vec![0.0f64; d];
                 let mut dbias = vec![0.0f64; d];
                 for i in 0..n {
@@ -4254,5 +4305,159 @@ mod faer_gemm_tests {
         assert_eq!(restored.2, baseline.2);
         // Restore the default (backend off) for the rest of the process.
         set_faer_gemm_backend_for_test(false);
+    }
+}
+
+#[cfg(test)]
+mod ln_avx2_tests {
+    //! TB5 gates: scalar-reference parity (tolerance-based, the fold order
+    //! and one-pass variance differ by design) and bit-identity across
+    //! forced thread counts (the block grid is thread-independent).
+
+    use super::*;
+    use crate::set_forced_parallel_threads;
+
+    /// Serializes the flag-toggling tests: `LN_AVX2` is process-global and
+    /// the default test runner runs tests in parallel.
+    static LN_FLAG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct LnCase {
+        n: usize,
+        d: usize,
+        x: Vec<f32>,
+        gain: Vec<f32>,
+        bias: Vec<f32>,
+        eps: f32,
+    }
+
+    fn ln_case(n: usize, d: usize) -> LnCase {
+        let x: Vec<f32> = (0..n * d)
+            .map(|i| ((i * 7919) % 1013) as f32 / 506.5 - 1.0 + (i % 17) as f32 * 0.05)
+            .collect();
+        let gain: Vec<f32> = (0..d).map(|j| 0.5 + (j % 7) as f32 * 0.1).collect();
+        let bias: Vec<f32> = (0..d).map(|j| -0.2 + (j % 5) as f32 * 0.05).collect();
+        LnCase {
+            n,
+            d,
+            x,
+            gain,
+            bias,
+            eps: 1e-5,
+        }
+    }
+
+    fn run_ln(case: &LnCase, avx2: bool) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        LN_AVX2.store(avx2, std::sync::atomic::Ordering::Relaxed);
+        let mut g = Graph::new();
+        let x = g
+            .leaf(&[case.n, case.d], case.x.clone())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let gain = g
+            .leaf(&[case.d], case.gain.clone())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let bias = g
+            .leaf(&[case.d], case.bias.clone())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let y = g
+            .layer_norm(x, gain, bias, case.eps)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let seed: Vec<f32> = (0..case.n * case.d)
+            .map(|i| ((i * 104729) % 997) as f32 / 498.5 - 1.0)
+            .collect();
+        let seed_leaf = g
+            .leaf(&[case.n, case.d], seed)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let product = g.mul(y, seed_leaf).unwrap_or_else(|e| panic!("{e}"));
+        let root = g.sum(product).unwrap_or_else(|e| panic!("{e}"));
+        g.backward(root).unwrap_or_else(|e| panic!("{e}"));
+        let out = g.value(y).unwrap_or_else(|e| panic!("{e}")).data().to_vec();
+        let gx = g
+            .grad(x)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("x must have a gradient"))
+            .to_vec();
+        let dgain = g
+            .grad(gain)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("gain must have a gradient"))
+            .to_vec();
+        LN_AVX2.store(false, std::sync::atomic::Ordering::Relaxed);
+        (out, gx, dgain)
+    }
+
+    fn max_abs(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn layer_norm_avx2_matches_scalar_reference_across_shapes() {
+        let _guard = LN_FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for &(n, d) in &[
+            (1usize, 1usize),
+            (3, 1),
+            (2, 3),
+            (2, 4),
+            (5, 5),
+            (17, 8),
+            (16, 16),
+            (33, 17),
+            (16, 64),
+            (35, 128),
+            (16, 256),
+        ] {
+            let case = ln_case(n, d);
+            let (out_scalar, gx_scalar, dgain_scalar) = run_ln(&case, false);
+            let (out_avx2, gx_avx2, dgain_avx2) = run_ln(&case, true);
+            let gate = 2e-6f32;
+            assert!(
+                max_abs(&out_avx2, &out_scalar) <= gate,
+                "n={n} d={d}: fwd out diff {}",
+                max_abs(&out_avx2, &out_scalar)
+            );
+            assert!(
+                max_abs(&gx_avx2, &gx_scalar) <= gate,
+                "n={n} d={d}: gx diff {}",
+                max_abs(&gx_avx2, &gx_scalar)
+            );
+            assert!(
+                max_abs(&dgain_avx2, &dgain_scalar) <= gate,
+                "n={n} d={d}: dgain diff {}",
+                max_abs(&dgain_avx2, &dgain_scalar)
+            );
+        }
+    }
+
+    #[test]
+    fn layer_norm_avx2_bit_identical_across_thread_counts() {
+        let _guard = LN_FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let case = ln_case(64, 128);
+        let mut reference: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = None;
+        for threads in [1usize, 2, 3, 5, 8, 16] {
+            set_forced_parallel_threads(threads);
+            let run = run_ln(&case, true);
+            match &reference {
+                None => reference = Some(run),
+                Some((out, gx, dgain)) => {
+                    assert_eq!(&run.0, out, "fwd out differs at threads={threads}");
+                    assert_eq!(&run.1, gx, "gx differs at threads={threads}");
+                    assert_eq!(&run.2, dgain, "dgain differs at threads={threads}");
+                }
+            }
+        }
+        set_forced_parallel_threads(0);
+    }
+
+    #[test]
+    fn layer_norm_scalar_flag_off_stays_bit_identical() {
+        let _guard = LN_FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let case = ln_case(32, 64);
+        let a = run_ln(&case, false);
+        let b = run_ln(&case, false);
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1, b.1);
+        assert_eq!(a.2, b.2);
     }
 }

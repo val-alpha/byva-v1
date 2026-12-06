@@ -63,6 +63,11 @@ impl Tensor {
         &self.data
     }
 
+    /// Consumes the tensor and returns its flat element buffer.
+    pub fn into_inner(self) -> Vec<f32> {
+        self.data
+    }
+
     /// Reads the element at a multi-dimensional index.
     pub fn get(&self, index: &[usize]) -> Result<f32, TensorError> {
         let flat = self.flat_index(index)?;

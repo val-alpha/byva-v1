@@ -997,3 +997,36 @@ preregistered "~80 ms" bucket was a subtraction-residual estimate; the
 attributed concrete work is ~35 ms. A persistent-arena fix is preregistered
 as a candidate (~5% expected, below the 10% gate alone) and was NOT
 executed - identification only, decision open.
+
+## TB4+TB5 combined A/B: graph-arena + LayerNorm AVX2 - ADOPT opt-in (2026-12-06)
+
+Preregistered in `docs/TRANSFORMER_BLOCK_AUDIT.md` (recorded before any
+measurement) and executed as two interleaved 5-pair A/B windows at the TINY
+protocol. Control = the adopted faer opt-in configuration; treatment adds
+`BYVA_TRAIN_GRAPH_ARENA=1` (TB4: persistent per-spec leaf buffers via
+`Graph::take_leaf_data` + persistent flat grads written in place) and
+`BYVA_TRAIN_LN_AVX2=1` (TB5: 2-pass forward / 3-pass backward AVX2 LayerNorm
+kernels, fixed 16-row-block grid, fixed-order f64 folds).
+
+| Window | control p50 | treatment p50 | ratio | p95 control / treatment |
+|---|---|---|---|---|
+| run 1 | 618.8 ms | 587.5 ms | 0.949 (+5.1%) | 709.9 / 692.6 ms |
+| run 2 | 616.7 ms | 582.0 ms | 0.944 (+5.6%) | 697.5 / 684.7 ms |
+
+Parity gates PASS with headroom in both windows (worst loss diff 5.200e-06
+vs 5e-3 gate; worst weight diff 4.809e-06 vs 1e-3 gate across 11,571,712
+params; final loss 3.6071 in every run). The TB4 arena arm alone is
+BIT-IDENTICAL at production scale (40-step checkpoint `cmp`), so the whole
+numeric delta comes from the declared LN f64 fold noise.
+
+Determinism: LN AVX2 bit-identical across forced thread counts {1,2,3,5,8,16};
+scalar path untouched when the flag is OFF. Gate suite (fmt, clippy
+-D warnings, workspace tests release 39 suites / 273 tests, cargo doc,
+python unittest 84 OK) passed twice.
+
+Decision (preregistered rule): ADOPT as OPT-IN, defaults stay OFF. The
++31-35 ms/step recovery confirms the TB4 attribution (~30 ms of the ~35 ms
+bookkeeping bucket) by execution. The 10% default-flip bar remains unmet;
+the params-to-leaf copy (46 MB) and the graph drop cycle (~17.6 ms) stay in
+the backlog (ownership refactor / op-level pooling). See
+`training/bench_tb45_ab.py` and `docs/TRANSFORMER_BLOCK_AUDIT.md`.

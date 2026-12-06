@@ -30,4 +30,4 @@ pub use sft::{
     SftDataset, SftExample, TOOLS_SPEC, build_dataset, canonical_text, identity_examples,
     load_examples, render_stream, tool_behavior_examples,
 };
-pub use training::Trainer;
+pub use training::{Trainer, set_graph_arena_for_test};

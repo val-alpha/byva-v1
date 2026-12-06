@@ -97,6 +97,62 @@ impl Optimizer {
     }
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static GRAPH_ARENA: AtomicBool = AtomicBool::new(false);
+static GRAPH_ARENA_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Runtime gate for the TB4 graph-arena path: `BYVA_TRAIN_GRAPH_ARENA=1`
+/// routes `train_step` through persistent per-spec leaf buffers and a
+/// persistent flat grads buffer written in place. Plain atomic + OnceLock
+/// (same pattern as the autodiff `BF16_PROBS` gate) so tests can toggle
+/// without process-env races. Default OFF, which keeps the per-step
+/// fresh-allocation path bit-for-bit.
+fn graph_arena_enabled() -> bool {
+    GRAPH_ARENA_INIT.get_or_init(|| {
+        if std::env::var("BYVA_TRAIN_GRAPH_ARENA").ok().as_deref() == Some("1") {
+            GRAPH_ARENA.store(true, Ordering::Relaxed);
+        }
+    });
+    GRAPH_ARENA.load(Ordering::Relaxed)
+}
+
+/// Diagnostic/test hook: crate-wide toggle for the graph-arena path so the
+/// trainer-level A/B tests can flip it without process-env races (same
+/// spirit and pattern as `byva_autodiff::set_forced_parallel_threads`).
+/// Production activation is the `BYVA_TRAIN_GRAPH_ARENA=1` environment
+/// variable.
+#[doc(hidden)]
+pub fn set_graph_arena_for_test(on: bool) {
+    GRAPH_ARENA_INIT.get_or_init(|| {});
+    GRAPH_ARENA.store(on, Ordering::Relaxed);
+}
+
+/// Persistent step-to-step storage for the arena path (TB4): per-spec leaf
+/// buffers returned from the graph after each step and refilled from
+/// `params`, plus the flat grads buffer written in place (specs whose leaf
+/// produced no gradient are re-zeroed explicitly, matching the legacy
+/// zero-alloc semantics exactly).
+struct ArenaState {
+    leaf_pool: Vec<Vec<f32>>,
+    grads: Vec<f32>,
+    written: Vec<bool>,
+}
+
+impl ArenaState {
+    fn new(layout: &ParamLayout) -> Self {
+        Self {
+            leaf_pool: layout
+                .specs
+                .iter()
+                .map(|spec| vec![0.0; spec.len])
+                .collect(),
+            grads: vec![0.0; layout.total],
+            written: vec![false; layout.specs.len()],
+        }
+    }
+}
+
 /// The ne2410 trainer over one packed train/val dataset.
 pub struct Trainer {
     config: TrainConfig,
@@ -123,6 +179,7 @@ pub struct Trainer {
     mixture_history: Vec<MixtureRecord>,
     train_mask: Option<Vec<f32>>,
     val_mask: Option<Vec<f32>>,
+    arena: Option<ArenaState>,
 }
 
 impl Trainer {
@@ -212,6 +269,7 @@ impl Trainer {
             en_cursor: 0,
             id_share,
             mixture_history: Vec::new(),
+            arena: None,
         })
     }
 
@@ -337,6 +395,7 @@ impl Trainer {
             mixture_history: Vec::new(),
             train_mask: None,
             val_mask: None,
+            arena: None,
         };
         if let (Some(train_mask), Some(val_mask)) = (train_mask, val_mask) {
             trainer.set_loss_masks(train_mask, val_mask)?;
@@ -678,6 +737,7 @@ impl Trainer {
             mixture_history: meta.mixture_history,
             train_mask: None,
             val_mask: None,
+            arena: None,
         };
         if let Some((train_mask, val_mask)) = masks {
             trainer.set_loss_masks(train_mask, val_mask)?;
@@ -735,8 +795,16 @@ impl Trainer {
                 mask.extend_from_slice(&weights[span]);
             }
         }
+        let mut arena = graph_arena_enabled().then(|| {
+            self.arena
+                .take()
+                .unwrap_or_else(|| ArenaState::new(&self.layout))
+        });
         let mut graph = Graph::new();
-        let leaves = self.leaves(&mut graph)?;
+        let leaves = match &mut arena {
+            Some(arena) => Self::leaves_arena(&self.layout, &self.params, &mut graph, arena)?,
+            None => self.leaves(&mut graph)?,
+        };
         let loss_node = forward(
             &mut graph,
             &self.config.model,
@@ -748,12 +816,39 @@ impl Trainer {
         )?;
         let loss_value = graph.value(loss_node)?.data()[0];
         graph.backward(loss_node)?;
-        let mut grads = vec![0.0f32; self.layout.total];
-        for (spec, leaf) in self.layout.specs.iter().zip(&leaves) {
-            if let Some(gradient) = graph.grad(*leaf)? {
-                grads[spec.offset..spec.offset + spec.len].copy_from_slice(gradient);
+        let mut legacy_grads;
+        let grads: &mut [f32] = match &mut arena {
+            Some(arena) => {
+                for (index, (spec, leaf)) in self.layout.specs.iter().zip(&leaves).enumerate() {
+                    if let Some(gradient) = graph.grad(*leaf)? {
+                        arena.grads[spec.offset..spec.offset + spec.len].copy_from_slice(gradient);
+                        arena.written[index] = true;
+                    } else {
+                        arena.written[index] = false;
+                    }
+                }
+                for (index, spec) in self.layout.specs.iter().enumerate() {
+                    if !arena.written[index] {
+                        arena.grads[spec.offset..spec.offset + spec.len].fill(0.0);
+                    }
+                }
+                for (index, leaf) in leaves.iter().enumerate() {
+                    if let Some(buffer) = graph.take_leaf_data(*leaf)? {
+                        arena.leaf_pool[index] = buffer;
+                    }
+                }
+                &mut arena.grads
             }
-        }
+            None => {
+                legacy_grads = vec![0.0f32; self.layout.total];
+                for (spec, leaf) in self.layout.specs.iter().zip(&leaves) {
+                    if let Some(gradient) = graph.grad(*leaf)? {
+                        legacy_grads[spec.offset..spec.offset + spec.len].copy_from_slice(gradient);
+                    }
+                }
+                &mut legacy_grads
+            }
+        };
         let supervised = mask
             .as_deref()
             .map(|weights| weights.iter().sum::<f32>())
@@ -761,13 +856,13 @@ impl Trainer {
         let next_step = self.step + 1;
         if supervised > 0.0 {
             if let Some(clip_norm) = self.config.clip_norm {
-                clip_gradients(&mut grads, clip_norm as f32);
+                clip_gradients(grads, clip_norm as f32);
             }
             let lr = self.config.learning_rate_at(next_step);
             self.optimizer.set_learning_rate(lr)?;
-            self.optimizer
-                .step(&mut self.params, &grads, &self.layout)?;
+            self.optimizer.step(&mut self.params, grads, &self.layout)?;
         }
+        self.arena = arena;
         self.batch_cursor = (self.batch_cursor + self.batch_size) % count;
         self.step = next_step;
         self.loss_history.push(loss_value);
@@ -922,6 +1017,29 @@ impl Trainer {
         Ok(leaves)
     }
 
+    /// Arena variant of [`Trainer::leaves`] (TB4): refills the persistent
+    /// per-spec buffers from `params` and moves them into the graph; the
+    /// buffers come back via `Graph::take_leaf_data` after the backward
+    /// pass, so no per-step leaf allocation or free happens. Associated (no
+    /// `&self`) so the `arena` borrow stays disjoint from the layout and
+    /// params borrows.
+    fn leaves_arena(
+        layout: &ParamLayout,
+        params: &[f32],
+        graph: &mut Graph,
+        arena: &mut ArenaState,
+    ) -> Result<Vec<NodeId>, TrainerError> {
+        let mut leaves = Vec::with_capacity(layout.specs.len());
+        for (index, spec) in layout.specs.iter().enumerate() {
+            let span = spec.offset..spec.offset + spec.len;
+            let buffer = &mut arena.leaf_pool[index];
+            buffer.clear();
+            buffer.extend_from_slice(&params[span]);
+            leaves.push(graph.leaf(&spec.shape, std::mem::take(buffer))?);
+        }
+        Ok(leaves)
+    }
+
     /// Writes a checkpoint capturing the exact resumable state.
     pub fn save(&self, path: &std::path::Path) -> Result<(), TrainerError> {
         let params: Vec<TensorDesc> = self
@@ -1051,5 +1169,73 @@ mod clip_tests {
         let mut grads = vec![0.0; 4];
         clip_gradients(&mut grads, 1.0);
         assert!(grads.iter().all(|g| *g == 0.0));
+    }
+}
+
+#[cfg(test)]
+mod arena_tests {
+    //! TB4 determinism gate: the arena path changes no arithmetic, so a full
+    //! run must be bit-identical to the legacy path (loss history and final
+    //! params exactly equal).
+
+    use super::set_graph_arena_for_test;
+    use crate::{ModelConfig, OptimizerKind, TrainConfig, Trainer};
+    use byva_data::pack;
+
+    fn arena_test_config(steps: u64) -> TrainConfig {
+        TrainConfig {
+            model: ModelConfig {
+                vocab: 64,
+                d_model: 16,
+                n_layers: 2,
+                n_heads: 2,
+                ffn: 32,
+                seq_len: 8,
+            },
+            optimizer: OptimizerKind::AdamW,
+            learning_rate: 1e-2,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.0,
+            clamp_min: 0.25,
+            clamp_max: 4.0,
+            steps,
+            token_budget: 32,
+            seed: 42,
+            warmup_steps: 2,
+            floor_ratio: 0.1,
+            eval_every: 2,
+            eval_rows: 2,
+            mixture_target_id: None,
+            mixture_band: 0.1,
+            clip_norm: None,
+        }
+    }
+
+    fn arena_token_stream(length: usize) -> Vec<u32> {
+        (0..length as u32).map(|i| (i * 37 + 11) % 64).collect()
+    }
+
+    fn run_steps(steps: u64) -> (Vec<f32>, Vec<f32>) {
+        let data = pack(&arena_token_stream(600), 8).unwrap_or_else(|e| panic!("{e}"));
+        let mut trainer = Trainer::new(
+            arena_test_config(steps),
+            data.train().clone(),
+            data.val().clone(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        trainer.run().unwrap_or_else(|e| panic!("{e}"));
+        (trainer.loss_history().to_vec(), trainer.params().to_vec())
+    }
+
+    #[test]
+    fn graph_arena_path_is_bit_identical_to_legacy() {
+        let (loss_legacy, params_legacy) = run_steps(6);
+        set_graph_arena_for_test(true);
+        let (loss_arena, params_arena) = run_steps(6);
+        set_graph_arena_for_test(false);
+        assert_eq!(loss_legacy, loss_arena, "loss history diverged");
+        assert_eq!(params_legacy, params_arena, "params diverged");
     }
 }

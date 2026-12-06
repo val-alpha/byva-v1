@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- TB4+TB5 combined execution (transformer-block audit, 2026-12-06): opt-in
+  flags `BYVA_TRAIN_GRAPH_ARENA=1` (persistent per-spec leaf buffers +
+  persistent flat grads written in place in `train_step`; bit-identical to
+  the legacy path by construction and verified at production scale) and
+  `BYVA_TRAIN_LN_AVX2=1` (AVX2 LayerNorm forward 2-pass / backward 3-pass
+  kernels with a fixed 16-row-block grid; thread-count independent;
+  parity-gated f64 fold noise). Interleaved A/B vs the adopted faer state:
+  0.949 / 0.944 p50 ratios (+5.1% / +5.6%, +31-35 ms/step) with parity
+  5.2e-06 / 4.8e-06 across 11,571,712 params - ADOPTED as OPT-IN per the
+  preregistered rule, defaults stay OFF. New harness
+  `training/bench_tb45_ab.py`. See `docs/TRANSFORMER_BLOCK_AUDIT.md` and
+  `docs/PERFORMANCE.md`.
 - TB3 softmax ILP4 sweep (transformer-block-audit bundle, 2026-12-04):
   opt-in flag `BYVA_TRAIN_SOFTMAX_ILP4=1` routes the fast tied-CE forward
   sweep through a 2-pass unroll-x4 kernel with four independent f64 partial
