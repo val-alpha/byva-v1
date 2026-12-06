@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Governance hardening (2026-12-07): model card `docs/MODEL_CARD.md`
+  (honest v0.1.0 record: measured smoke-scale results, known failures K3/K6,
+  NOT RUN gates, limitations, ethical notes); `CODE_OF_CONDUCT.md`
+  (Contributor Covenant 2.1); `deny.toml` + a new `deny` CI job running
+  cargo-deny (advisories, licenses, bans, sources) via the SHA-pinned
+  `EmbarkStudios/cargo-deny-action` v2.1.5; `docs/RELATED_WORK.md`
+  (external performance research notes with per-entry verification level);
+  and an artifact backup policy section in `docs/DATA.md` (D-0007, honest
+  single-copy risk statement). README now links the model card.
+  Known limitation, recorded honestly: code-coverage reporting was reviewed
+  and deliberately deferred (CI fragility); fuzz targets are checked in CI
+  but not run on a schedule; benchmarks stay manual per D-0010.
 - TB4+TB5 combined execution (transformer-block audit, 2026-12-06): opt-in
   flags `BYVA_TRAIN_GRAPH_ARENA=1` (persistent per-spec leaf buffers +
   persistent flat grads written in place in `train_step`; bit-identical to
