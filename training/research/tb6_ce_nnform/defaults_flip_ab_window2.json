@@ -1,0 +1,129 @@
+{
+  "protocol": {
+    "steps_per_run": 40,
+    "pairs": 5,
+    "model_flags": [
+      "--d-model",
+      "256",
+      "--layers",
+      "4",
+      "--heads",
+      "8",
+      "--ffn",
+      "1024",
+      "--vocab",
+      "32768",
+      "--seq-len",
+      "128",
+      "--token-budget",
+      "1024",
+      "--lr",
+      "1e-3",
+      "--warmup",
+      "0",
+      "--floor-ratio",
+      "1.0",
+      "--weight-decay",
+      "0.01",
+      "--eval-every",
+      "1000000",
+      "--log-every",
+      "1",
+      "--seed",
+      "1"
+    ],
+    "seed": 1,
+    "arm_flags": {
+      "legacy": {
+        "BYVA_TRAIN_GEMM_BACKEND": "0",
+        "BYVA_TRAIN_GRAPH_ARENA": "0",
+        "BYVA_TRAIN_LN_AVX2": "0",
+        "BYVA_TRAIN_CE_NN_FORM": "0"
+      },
+      "defaults": {
+        "BYVA_TRAIN_CE_NN_FORM": "0"
+      }
+    },
+    "arm_flags_note": "defaults arm = flip keys unset (production default after D-0031); CE_NN_FORM pinned 0 on both arms so the three flip flags are isolated from D-0032"
+  },
+  "legacy": {
+    "runs": 5,
+    "step_seconds_p50": 0.764536,
+    "step_seconds_p95": 0.935609,
+    "step_seconds_mean": 0.7783501700000001,
+    "final_losses": [
+      3.6067,
+      3.6067,
+      3.6067,
+      3.6067,
+      3.6067
+    ]
+  },
+  "defaults": {
+    "runs": 5,
+    "step_seconds_p50": 0.5878680000000001,
+    "step_seconds_p95": 0.7758959999999999,
+    "step_seconds_mean": 0.598819485,
+    "final_losses": [
+      3.6071,
+      3.6071,
+      3.6071,
+      3.6071,
+      3.6071
+    ]
+  },
+  "p50_ratio_defaults_over_legacy": 0.7689212803582828,
+  "p50_delta_seconds": 0.17666799999999994,
+  "max_final_loss_gap": 0.00039999999999995595,
+  "paired_numeric": [
+    {
+      "steps_compared": 40,
+      "max_abs_loss_diff": 0.0003322000000003378,
+      "final_loss_legacy": 3.606718,
+      "final_loss_defaults": 3.6070502,
+      "max_abs_weight_diff": 0.00031634047627449036,
+      "params_compared": 11571712
+    },
+    {
+      "steps_compared": 40,
+      "max_abs_loss_diff": 0.0003322000000003378,
+      "final_loss_legacy": 3.606718,
+      "final_loss_defaults": 3.6070502,
+      "max_abs_weight_diff": 0.00031634047627449036,
+      "params_compared": 11571712
+    },
+    {
+      "steps_compared": 40,
+      "max_abs_loss_diff": 0.0003322000000003378,
+      "final_loss_legacy": 3.606718,
+      "final_loss_defaults": 3.6070502,
+      "max_abs_weight_diff": 0.00031634047627449036,
+      "params_compared": 11571712
+    },
+    {
+      "steps_compared": 40,
+      "max_abs_loss_diff": 0.0003322000000003378,
+      "final_loss_legacy": 3.606718,
+      "final_loss_defaults": 3.6070502,
+      "max_abs_weight_diff": 0.00031634047627449036,
+      "params_compared": 11571712
+    },
+    {
+      "steps_compared": 40,
+      "max_abs_loss_diff": 0.0003322000000003378,
+      "final_loss_legacy": 3.606718,
+      "final_loss_defaults": 3.6070502,
+      "max_abs_weight_diff": 0.00031634047627449036,
+      "params_compared": 11571712
+    }
+  ],
+  "worst_max_abs_loss_diff": 0.0003322000000003378,
+  "worst_max_abs_weight_diff": 0.00031634047627449036,
+  "gates": {
+    "loss_abs": 0.005,
+    "weight_abs": 0.001,
+    "win_ratio": 0.9
+  },
+  "parity_pass": true,
+  "decision": "ADOPT (parity PASS, >=10% faster) - defaults ON confirmed (D-0031)"
+}

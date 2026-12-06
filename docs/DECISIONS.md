@@ -497,3 +497,104 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   training target; any change to call canonicalization must re-run the
   CLI unit tests and the harness; the result is recorded in
   `docs/PHASE6_REPORT.md` (addendum 5).
+
+## D-0031 — Defaults flip: faer GEMM backend, graph-arena, and LayerNorm AVX2 become the production defaults
+
+- Status: Accepted (preregistered A/B PASSED, see the results amendment
+  below: parity PASS, p50 ratio 0.798)
+- Date: 2026-12-07
+- Decision: The three opt-in performance paths adopted by TB1/TB2 (faer
+  GEMM backend), TB4 (graph-arena), and TB5 (LayerNorm AVX2) become the
+  defaults. The legacy paths remain reachable bit-for-bit as escape
+  hatches: `BYVA_TRAIN_GEMM_BACKEND=0`, `BYVA_TRAIN_GRAPH_ARENA=0`, and
+  `BYVA_TRAIN_LN_AVX2=0` each restore the previous default for their own
+  path. All three flags keep the AtomicBool + OnceLock pattern; without
+  the `faer-gemm` feature the GEMM dispatcher is compile-gated to the
+  legacy kernels, so CI (which builds without the feature) is unaffected.
+- Rationale: each path individually passed its preregistered A/B gate
+  (TB1/TB2: >=10% with parity PASS; TB4 and TB5 adopted opt-in in PR #25
+  with bit-identical determinism and measured recovery); the combined
+  configuration is the same code path already exercised by the
+  `bench_tb45_ab.py` treatment arm. Leaving them opt-in means every
+  recorded run and harness must remember three environment variables,
+  which is error-prone (D-0008: recorded numbers must state their
+  configuration). The flip was preregistered in
+  `docs/TRANSFORMER_BLOCK_AUDIT.md` (2026-12-07, Disposisi 3) with
+  harness `training/bench_defaults_flip_ab.py` and the standing decision
+  rule: adopt at >=10% p50 full-step improvement with parity PASS
+  (loss 5e-3 / weight 1e-3 at 11,571,712 params); a parity FAIL stops
+  the flip.
+- Consequences: historical harnesses that pinned arms explicitly
+  (`bench_tb45_ab.py`, `bench_softmax_ilp4_ab.py`, `bench_gemm_backend_ab.py`
+  treatment arms) are unaffected; `bench_gemm_backend_ab.py`'s
+  no-env control arm now measures the faer default, so its control arm
+  pins `BYVA_TRAIN_GEMM_BACKEND=0` explicitly. New A/B harnesses must pin
+  BOTH arms explicitly. Determinism contracts (bit-identity across forced
+  thread widths for every flag combination) are unchanged and re-verified
+  in the test suite.
+
+### D-0031 results amendment (2026-12-07, preregistered A/B)
+
+- Harness `training/bench_defaults_flip_ab.py` (interleaved 5 pairs x 40
+  steps, TINY protocol, seed 1, one shared release binary with the
+  `faer-gemm` feature; legacy arm pins `=0` on all three flags, defaults
+  arm leaves them unset): p50 750.7 ms/step (legacy) vs 598.9 ms/step
+  (defaults) = ratio 0.798 (+20.2%, +151.8 ms/step). Paired parity across
+  all 5 pairs: max-abs loss diff 3.322e-04 (gate 5e-3), max-abs weight
+  diff 3.163e-04 across 11,571,712 params (gate 1e-3) - PASS. Decision:
+  ADOPTED; the flip stands. Result JSON: workdir
+  `defaults_flip_ab_result.json` (protocol and per-pair numbers embedded).
+
+## D-0032 — CE nn-form tied-CE kernels become the default CE path
+
+- Status: Accepted (2 preregistered A/B windows PASS, see amendment below)
+- Date: 2026-12-07
+- Decision: The preregistered CE-NNFORM kernels (`ce_logits_nn_form` for
+  the tied-CE forward logits and `ce_gtable_nn_form` for the f32
+  blocked-backward gtable, both faer nn-form calls whose dst IS the
+  production row-major buffer) become the default tied-CE path. The
+  blocked default paths (`batched_nt` / `batched_wgrad`) stay reachable
+  as an escape hatch via `BYVA_TRAIN_CE_NN_FORM=0`. The kernels require
+  the faer backend (feature `faer-gemm`); without the feature the
+  dispatch is compile-gated to the legacy kernels. The identification
+  REA closed TB6 at the identification stage (no headroom measured for
+  task-grain interleaving) and replaced the packed-panel wgrad idea with
+  these layout-equivalent nn-form kernels; the packed-panel variant
+  measured 2-4x WORSE in the REA micro-bench and is not pursued.
+- Rationale: preregistered in `docs/TRANSFORMER_BLOCK_AUDIT.md`
+  (2026-12-07, Disposisi 2) with harness `training/bench_ce_nnform_ab.py`
+  and the standing rule (adopt at >=10% p50 with parity PASS; non-win
+  keeps the flag opt-in-off). The A/B (interleaved 5 pairs x 40 steps,
+  TINY protocol, seed 1, shared release binary, both arms pinned to the
+  D-0031 defaults, only `BYVA_TRAIN_CE_NN_FORM` differing) measured p50
+  598.5 ms/step (control) vs 528.5 ms/step (treatment) = ratio 0.883
+  (+11.7%, +70.0 ms/step), clearing the 10% gate. Parity is
+  BIT-IDENTICAL across all 5 pairs: max-abs loss diff 0.000e+00 and
+  max-abs weight diff 0.000e+00 across 11,571,712 params - the strongest
+  parity class in the project record, matching the REA oracle (max abs
+  diff 0.000e0 vs `batched_nt`/`batched_wgrad`).
+- Consequences: combined with D-0031, the TINY full-step p50 moves from
+  the 750.7 ms legacy state to 528.5 ms (~0.70x, about -30%) on this
+  host; against the recorded same-window PyTorch baseline (282-298
+  ms/step) the ratio improves from ~0.48x to ~0.56x - K6 (>=2x) remains
+  FAIL and is recorded honestly. Determinism contract unchanged
+  (bit-identical across forced thread widths {1,2,3,5,8,16}, tested);
+  streaming, bf16-probs, and fused-CE paths are untouched. New A/B
+  harnesses must pin both arms explicitly (D-0031 consequence).
+
+### D-0031/D-0032 window-2 amendment (2026-12-07, 2x verification)
+
+Both A/Bs were re-run as independent second windows with hardened arm
+pinning (`BYVA_TRAIN_CE_NN_FORM` explicit on both arms of both harnesses,
+so each window isolates exactly its candidate). Results CONFIRM window 1:
+
+- Defaults flip window 2: p50 764.5 ms (legacy) vs 587.9 ms (defaults) =
+  ratio 0.769 (+23.1%); parity identical to window 1 (3.322e-04 loss /
+  3.163e-04 weight, PASS).
+- CE nn-form window 2: p50 595.8 ms (control pinned `=0`) vs 523.3 ms
+  (treatment) = ratio 0.878 (+12.2%); parity BIT-IDENTICAL again
+  (0.000e+00 / 0.000e+00).
+- An intermediate rerun was discarded and recorded honestly: started after
+  the D-0032 flip with an unpinned control arm, both arms measured the
+  same nn-form path (ratio 1.017, pure noise). Committed result JSONs for
+  both windows: `training/research/tb6_ce_nnform/`.

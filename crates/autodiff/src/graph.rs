@@ -279,20 +279,49 @@ fn softmax_ilp4_enabled() -> bool {
 
 /// Routes the LayerNorm forward and backward through the AVX2 kernel pair in
 /// [`crate::ln_avx2`] (TB5): forward 2 passes, backward 3 passes, fixed
-/// 16-row-block partition with fixed-order f64 folds. Default OFF, which
-/// keeps the scalar f64 reference path bit-for-bit. The flag is a plain
+/// 16-row-block partition with fixed-order f64 folds. Default ON since
+/// D-0031 (preregistered defaults-flip, 2026-12-07); the scalar f64
+/// reference path stays bit-for-bit reachable as an escape hatch via
+/// `BYVA_TRAIN_LN_AVX2=0`. The flag is a plain
 /// atomic so unit tests can toggle it without process-env races (same
 /// pattern as [`SOFTMAX_ILP4`]).
-static LN_AVX2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LN_AVX2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static LN_AVX2_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 fn ln_avx2_fast() -> bool {
     LN_AVX2_INIT.get_or_init(|| {
-        if std::env::var("BYVA_TRAIN_LN_AVX2").ok().as_deref() == Some("1") {
-            LN_AVX2.store(true, std::sync::atomic::Ordering::Relaxed);
+        if std::env::var("BYVA_TRAIN_LN_AVX2").ok().as_deref() == Some("0") {
+            LN_AVX2.store(false, std::sync::atomic::Ordering::Relaxed);
         }
     });
     LN_AVX2.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// CE nn-form experiment gate (preregistered in
+/// `docs/TRANSFORMER_BLOCK_AUDIT.md`, 2026-12-07):
+/// `BYVA_TRAIN_CE_NN_FORM=1` routes the tied-CE forward logits and the f32
+/// blocked-backward gtable through the layout-equivalent nn-form faer
+/// kernels (`ce_logits_nn_form` / `ce_gtable_nn_form`), whose dst IS the
+/// production row-major buffer and whose big `probs` operand is streamed
+/// contiguously (the wgrad form's strided-lhs gather is the measured
+/// deficit). Default ON since D-0032 (preregistered CE-NNFORM A/B WIN,
+/// 2026-12-07: bit-identical parity, p50 0.883x); the blocked default
+/// paths stay reachable as an escape hatch via `BYVA_TRAIN_CE_NN_FORM=0`.
+/// The flag needs the faer backend (feature `faer-gemm`, default ON since
+/// D-0031) to have any effect - without it the
+/// dispatch falls through to the legacy kernels. The flag is a plain
+/// atomic so unit tests can toggle it without process-env races (same
+/// pattern as [`FUSED_CE`]).
+static CE_NN_FORM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static CE_NN_FORM_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn ce_nn_form_enabled() -> bool {
+    CE_NN_FORM_INIT.get_or_init(|| {
+        if std::env::var("BYVA_TRAIN_CE_NN_FORM").ok().as_deref() == Some("0") {
+            CE_NN_FORM.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    CE_NN_FORM.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Round one f32 to the nearest f32 value that is exactly representable in
@@ -375,7 +404,11 @@ fn ce_forward_blocked(
         // from the axpy tier; determinism is preserved (fixed partition,
         // register-private accumulators).
         let mut probs = vec![0.0f32; n * vocab];
-        gemm::batched_nt(&mut probs, hidden_data, table_data, 1, n, vocab, d);
+        if !(ce_nn_form_enabled()
+            && gemm::ce_logits_nn_form(&mut probs, hidden_data, table_data, n, vocab, d))
+        {
+            gemm::batched_nt(&mut probs, hidden_data, table_data, 1, n, vocab, d);
+        }
         let mut rows = vec![
             CeRowStat {
                 max: 0.0,
@@ -643,7 +676,11 @@ fn ce_backward_blocked(
                 *slot = coef * hidden_data[i * d + l];
             }
         }
-        gemm::batched_wgrad(&mut gtable, probs, &h_scaled, 1, n, vocab, d);
+        if !(ce_nn_form_enabled()
+            && gemm::ce_gtable_nn_form(&mut gtable, probs, &h_scaled, n, vocab, d))
+        {
+            gemm::batched_wgrad(&mut gtable, probs, &h_scaled, 1, n, vocab, d);
+        }
         for i in 0..n {
             let target = targets[i] as usize;
             let g_row = &mut gtable[target * d..(target + 1) * d];
@@ -4459,5 +4496,123 @@ mod ln_avx2_tests {
         assert_eq!(a.0, b.0);
         assert_eq!(a.1, b.1);
         assert_eq!(a.2, b.2);
+    }
+}
+
+#[cfg(all(test, feature = "faer-gemm"))]
+mod ce_nnform_tests {
+    use super::*;
+    use crate::gemm::set_faer_gemm_backend_for_test;
+    use crate::set_forced_parallel_threads;
+
+    fn lock_all() -> (
+        std::sync::MutexGuard<'static, ()>,
+        std::sync::MutexGuard<'static, ()>,
+    ) {
+        let threads = super::thread_determinism_tests::THREAD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let backend = crate::TEST_HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (threads, backend)
+    }
+
+    fn fixture(n: usize, d: usize, vocab: usize) -> (Vec<f32>, Vec<f32>, Vec<u32>) {
+        let mut state = 0x2026_1207_5EED_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32 - 0.5
+        };
+        let hidden: Vec<f32> = (0..n * d).map(|_| next()).collect();
+        let table: Vec<f32> = (0..vocab * d).map(|_| next() * 0.25).collect();
+        let targets: Vec<u32> = (0..n).map(|i| (i * 7 % vocab) as u32).collect();
+        (hidden, table, targets)
+    }
+
+    fn run_ce(
+        n: usize,
+        d: usize,
+        vocab: usize,
+        hidden: &[f32],
+        table: &[f32],
+        targets: &[u32],
+    ) -> (u32, Vec<f32>, Vec<f32>) {
+        let dims = CeDims { n, d, vocab };
+        let (rows, probs) = ce_forward_blocked(hidden, table, targets, dims);
+        let row_scale: Vec<f64> = (0..n).map(|i| 1.0 + (i % 5) as f64 * 0.05).collect();
+        let (ghidden, gtable) =
+            ce_backward_blocked(hidden, table, targets, &rows, &row_scale, &probs, dims);
+        (rows[0].loss.to_bits() as u32, ghidden, gtable)
+    }
+
+    /// Preregistered determinism contract for `BYVA_TRAIN_CE_NN_FORM=1`: the
+    /// whole tied-CE forward/backward must stay bit-identical for every
+    /// forced parallel width. The nn-form kernels parallelize through
+    /// `Par::rayon(parallel_threads())`, so this genuinely exercises
+    /// different faer partition widths - a faer-side k-split would break the
+    /// per-element contraction order and fail here.
+    #[test]
+    fn ce_nnform_flag_bit_identical_across_thread_counts() {
+        let (_t, _b) = lock_all();
+        set_faer_gemm_backend_for_test(true);
+        CE_NN_FORM.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (n, d, vocab) = (192usize, 64usize, 4096usize);
+        let (hidden, table, targets) = fixture(n, d, vocab);
+        let baseline = run_ce(n, d, vocab, &hidden, &table, &targets);
+        for &threads in &[1usize, 2, 3, 5, 8, 16] {
+            set_forced_parallel_threads(threads);
+            let candidate = run_ce(n, d, vocab, &hidden, &table, &targets);
+            assert_eq!(
+                candidate.0, baseline.0,
+                "nn-form loss differs at forced threads={threads}"
+            );
+            assert_eq!(
+                candidate.1, baseline.1,
+                "nn-form ghidden differs at threads={threads}"
+            );
+            assert_eq!(
+                candidate.2, baseline.2,
+                "nn-form gtable differs at threads={threads}"
+            );
+        }
+        set_forced_parallel_threads(0);
+        CE_NN_FORM.store(false, std::sync::atomic::Ordering::Relaxed);
+        set_faer_gemm_backend_for_test(false);
+    }
+
+    /// The nn-form arm must track the legacy kernels closely (loose bound
+    /// only; the micro-bench oracle measured bit-identity at the production
+    /// shape, and the A/B parity gates govern adoption).
+    #[test]
+    fn ce_nnform_close_to_legacy() {
+        let (_t, _b) = lock_all();
+        set_faer_gemm_backend_for_test(true);
+        let (n, d, vocab) = (192usize, 64usize, 4096usize);
+        let (hidden, table, targets) = fixture(n, d, vocab);
+        let legacy = run_ce(n, d, vocab, &hidden, &table, &targets);
+        CE_NN_FORM.store(true, std::sync::atomic::Ordering::Relaxed);
+        let nnform = run_ce(n, d, vocab, &hidden, &table, &targets);
+        CE_NN_FORM.store(false, std::sync::atomic::Ordering::Relaxed);
+        set_faer_gemm_backend_for_test(false);
+        let loss_a = f32::from_bits(legacy.0);
+        let loss_b = f32::from_bits(nnform.0);
+        assert!(
+            (loss_a - loss_b).abs() <= 1e-4 + loss_a.abs() * 1e-4,
+            "loss deviates: legacy={loss_a} nn-form={loss_b}"
+        );
+        let mut worst_g = 0.0f32;
+        for (a, b) in legacy.1.iter().zip(&nnform.1) {
+            worst_g = worst_g.max((a - b).abs());
+        }
+        let mut worst_t = 0.0f32;
+        for (a, b) in legacy.2.iter().zip(&nnform.2) {
+            worst_t = worst_t.max((a - b).abs());
+        }
+        println!("ce_nnform worst ghidden diff {worst_g:.3e}, worst gtable diff {worst_t:.3e}");
+        assert!(worst_g <= 1e-3, "ghidden deviates: {worst_g}");
+        assert!(worst_t <= 1e-2, "gtable deviates: {worst_t}");
     }
 }
