@@ -68,6 +68,36 @@ limitation, not a completed Exa verification.
 - The repository license itself remains undecided (D-0009); dataset admission is
   independent of that and still mandatory.
 
+## Artifact backup policy (D-0007)
+
+Status: recorded 2026-12-07 as part of the governance review. D-0007 requires
+that data and training workflows "document external storage and checksum
+conventions"; this section is that documentation, stated honestly.
+
+- **What exists**: corpora, shards, checkpoints, and tokenizer/training
+  artifacts live outside Git on the project's external storage (Google Drive)
+  per D-0007. Every shard has a deterministic manifest with per-shard sha256
+  and byte counts (D-0012), and the production BPE artifact's manifest records
+  its sha256, so any copied artifact can be re-verified against its manifest.
+- **Honest limitation**: there is currently **no automated, versioned backup
+  pipeline**. The Drive copy is effectively a single copy that depends on
+  manual uploads; there is no scheduled snapshot, no off-site second location,
+  and no restore drill has been executed. This is a known risk, not a solved
+  problem.
+- **What loss would cost**: because the shard pipeline is deterministic
+  (D-0012) and the BPE trainer is deterministic (D-0017), most artifacts are
+  *reproducible from sources + scripts*; the true single-copy risk is
+  concentrated in (a) paid-GPU training checkpoints (Phase 3/8 runs on
+  Colab — weeks of compute to reproduce) and (b) any future gated-source
+  downloads (OSCAR-2301) that cannot be re-fetched without re-approval.
+- **Accepted practice for now**: before any large training run, checkpoints
+  and manifests are downloaded from the run host and uploaded to Drive in the
+  same session, with sha256 recorded in the run notes. Re-verify sha256
+  against the manifest after every manual copy.
+- **Open work item**: add a scheduled, checksum-verified backup job (second
+  location) and a documented restore drill before the first SMALL-scale GPU
+  training campaign; tracked in the governance backlog.
+
 ## Pipeline
 
 `training/byva_data.py` + `training/build_shards.py` turn JSONL `{"text": ...}` input
