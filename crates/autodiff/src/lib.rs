@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod error;
 mod gemm;
 mod graph;
+#[cfg(target_arch = "x86_64")]
+mod ln_avx2;
 mod optim;
 
 static FORCED_PARALLEL_THREADS: AtomicUsize = AtomicUsize::new(0);
