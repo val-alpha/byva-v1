@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Production defaults flip + CE nn-form adoption (transformer-block audit
+  chain, 2026-12-07): the three previously opt-in paths become defaults
+  with `=0` escape hatches - `BYVA_TRAIN_GEMM_BACKEND` (faer GEMM, D-0031),
+  `BYVA_TRAIN_GRAPH_ARENA` (TB4 persistent arena, D-0031), and
+  `BYVA_TRAIN_LN_AVX2` (TB5 AVX2 LayerNorm, D-0031). New preregistered
+  CE nn-form tied-CE kernels (`ce_logits_nn_form` / `ce_gtable_nn_form`,
+  faer nn-form calls whose dst is the production row-major buffer) adopt
+  the default CE path via `BYVA_TRAIN_CE_NN_FORM` (D-0032). Preregistered
+  interleaved A/Bs (5 pairs x 40 steps, TINY, seed 1, shared release
+  binary, every differing flag pinned on both arms; two independent
+  windows per A/B, confirming): defaults flip p50 ratios 0.798 / 0.769
+  (+20.2% / +23.1%) with parity 3.322e-04 loss / 3.163e-04 weight; CE
+  nn-form p50 ratios 0.883 / 0.878 (+11.7% / +12.2%) with BIT-IDENTICAL
+  parity (0.000e+00 both, both windows) across 11,571,712 params. Combined same-window
+  TINY full-step p50 750.7 -> 528.5 ms/step (~0.70x); vs the recorded
+  PyTorch baseline the trainer ratio improves from ~0.48x to ~0.56x - K6
+  (>=2x) remains FAIL (D-0008). New harnesses
+  `training/bench_defaults_flip_ab.py` and `training/bench_ce_nnform_ab.py`;
+  committed result JSONs under `training/research/tb6_ce_nnform/`; TB6
+  closed at identification and the packed-panel wgrad candidate rejected
+  (2-4x worse in the REA micro-bench). See `docs/DECISIONS.md`,
+  `docs/TRANSFORMER_BLOCK_AUDIT.md`, `docs/PERFORMANCE.md`.
+
 ### Added
 
 - Governance hardening (2026-12-07): model card `docs/MODEL_CARD.md`

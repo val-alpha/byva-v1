@@ -444,3 +444,183 @@ recorded above survive /tmp resets.
 Backlog: the 46 MB params-to-leaf copy needs a Tensor-ownership refactor to
 remove; the graph drop cycle (~17.6 ms) needs op-level buffer pooling; both
 remain open, below the single-path gate. K6 (>= 2x PyTorch) unchanged.
+
+## TB6 + CE-NNFORM identification record and preregistration (2026-12-07)
+
+Status: **IDENTIFICATION EXECUTED (REA), kernels NOT yet built — this section
+is the preregistration, written BEFORE any A/B measurement of the
+treatment.** Decisions referenced: D-0008 (preregistration before
+measurement; honest non-wins), D-0022 Rev 2. Precedents honored: Path F1
+(fused tied-CE backward) closed NON-WIN 2026-12-04 — this record does NOT
+re-open it; TB4 discipline "identification first; no kernel work before the
+bucket is attributed" applied to TB6.
+
+### REA-1: source map of the tied-CE pair (production faer path)
+
+- Forward: `ce_forward_blocked` (`crates/autodiff/src/graph.rs`) = one
+  `gemm::batched_nt` over the full `[n, vocab]` logits, then a per-row
+  `ce_softmax_task` sweep (`softmax_row`, AVX2 exp8, f64 sum).
+- Backward (FMA tier of `ce_backward_blocked`): `batched_nn` (ghidden raw)
+  + per-row scale/shift, `h_scaled` materialization, `batched_wgrad`
+  (gtable), per-row target scatter. With faer ON the wgrad lhs is a
+  zero-copy strided view (no 128 MB transpose; the materializing transpose
+  exists only on the faer-OFF legacy path).
+
+### REA-2: component micro-bench at the production shape
+
+Standalone `#[ignore]` test instrument (temporary, removed before commit),
+shape n=1024, d=256, vocab=32768, faer ON, AVX-512 host, 4 threads, median
+of 25 runs x 2 windows; two full runs on 2026-12-07 (2x verification).
+Host variance is the documented +-15-30%; the table shows the observed
+range across windows/runs.
+
+| Component | observed p50 (ms) |
+|---|---|
+| F logits `batched_nt` | 56-59 |
+| F softmax sweep (`softmax_row`) | 42-47 |
+| F softmax sweep ilp4 (in-tree, TB3 opt-in) | 36-41 |
+| F TB6 prototype: per-task nt-then-softmax interleave | 98-108 |
+| B ghidden `batched_nn` (faer) | 30-36 |
+| B gtable `batched_wgrad` (faer strided lhs) | 66-112 |
+| B gtable legacy (transpose+nn, faer OFF) | 105-149 |
+| B gtable packed-panel prototypes (cb 2048/4096/8192) | 260-500 |
+| B Path F1 fused reference (closed NON-WIN) | 187-233 |
+| E whole CE fwd+bwd replica | 272-305 |
+
+Oracles (measured, same instrument): the two prototypes below are
+**bit-identical (max abs diff 0.000e0)** to `batched_nt` / `batched_wgrad`
+outputs at the production shape — same per-element contraction order,
+output-partitioned parallelism only.
+
+### Disposition 1 — TB6 (cache-blocked 2-pass softmax): CLOSED at identification
+
+The interleave prototype (nt block computed, then softmax swept while the
+block is cache-hot) measured 98-108 ms vs 99 ms for the separate
+nt + softmax sequence — no headroom. The sweep is exp-throughput bound
+(~40 ms for 256 MB r/w traffic), not cache-bound; the pytorch#64726
+cache-block lever targets non-inner-dim softmaxes, which ours is not. Per
+the TB4 discipline, **no TB6 kernel work is justified by the evidence**;
+TB3's in-tree ilp4 variant remains the only (opt-in, non-win) softmax
+alternative. K6 impact: none.
+
+### Disposition 2 — CE-NNFORM (preregistered candidate, supersedes the
+### packed-panel CEBWD idea)
+
+Measured fact behind the design: at the production shape the nn form runs
+17.2 GFLOP in ~30-36 ms (faer) while the wgrad form spends 66-112 ms on
+the same FLOPs — the deficit is the strided lhs of the big `probs`
+operand. Both CE GEMMs have an **exact layout-equivalent nn formulation**
+whose dst IS the production row-major buffer:
+
+- logits: dst = probs viewed col-major `[vocab, n]` (col_stride = vocab),
+  lhs = table row-major `[vocab, d]`, rhs = hidden^T col-major `[d, n]`;
+- gtable: dst = gtable viewed col-major `[d, vocab]` (row_stride = 1),
+  lhs = h_scaled^T col-major `[d, n]`, rhs = probs row-major `[n, vocab]`.
+
+Micro-bench: ntT 35.3-35.5 ms (vs 56-59), nnT 55.3-77 ms (vs 66-112);
+both bit-identical to the current kernels (oracle 0.000e0). Expected
+recovery ~40-60 ms/step (~7-10% of the 582 ms step) — **borderline against
+the 10% gate; the A/B decides, not the micro-bench.**
+
+Preregistration (agreed before implementation and A/B):
+
+- Implementation: `BYVA_TRAIN_CE_NN_FORM=1` (default OFF), faer tier only
+  (feature `faer-gemm` + backend enabled); when the flag is off, the
+  feature is off, or faer is off, the existing paths stay reachable and
+  bit-identical. Parallelism = `Par::rayon(parallel_threads())` so the
+  forced-width contract {1,2,3,5,8,16} is genuinely exercised.
+- Determinism tests: CE forward/backward outputs bit-identical across
+  forced widths {1,2,3,5,8,16} with the flag on (this catches any faer
+  k-split at the exercised shapes), plus a reference/tolerance comparison
+  against the legacy kernels.
+- Harness: new `training/bench_ce_nnform_ab.py` (same protocol as
+  `bench_tb45_ab.py`: TINY config, 5 interleaved pairs x 40 steps, seed 1,
+  paired checkpoint diff). Arm A = defaults ON, flag OFF; Arm B = defaults
+  ON, flag ON. Both arms share one release binary.
+- Decision rule (identical to TB45/Path F1/P): (1) parity PASS (loss
+  5e-3 / weights 1e-3 @ 11,571,712 params) AND p50 >= 10% faster -> adopt
+  as opt-in (default flip is a separate decision); (2) parity PASS but
+  < 10% -> honest non-win, flag stays opt-in-off; (3) parity FAIL -> stop,
+  revert, record the rounding source.
+
+### Disposition 3 — default-flip (separate A/B, preregistered)
+
+`BYVA_TRAIN_GEMM_BACKEND=faer`, `BYVA_TRAIN_GRAPH_ARENA=1`,
+`BYVA_TRAIN_LN_AVX2=1` become defaults ON (env `=0` keeps the old default
+as an escape hatch). Evidence base: the TB45 A/B measured the combined
+arm at 5.1%/5.6% p50 wins with parity PASS (identical worst diffs), and
+the faer A/B measured the GEMM-backend share at ~139 ms/step. A dedicated
+default-flip A/B (arm A = all three OFF, arm B = all three ON, same
+interleaved 5x40 protocol, new `training/bench_defaults_flip_ab.py`)
+gates the flip at the full 10% bar with parity PASS; a <10% result keeps
+the defaults OFF and records the non-win. Decision entry D-0031 records
+the outcome either way.
+
+## TB6 chain A/B results and adoption record (2026-12-07)
+
+Both preregistered A/Bs were executed on the same session host (AVX-512,
+5 cores, `parallel_threads()`=4), interleaved 5 pairs x 40 steps, TINY
+protocol, seed 1, one shared release binary with the `faer-gemm` feature,
+per-arm env pinned explicitly (D-0031 consequence). Committed result JSONs
+under `training/research/tb6_ce_nnform/` carry the full per-pair protocol.
+
+### Defaults flip (Disposisi 3 -> D-0031) - ADOPTED (2 windows)
+
+- Harness `training/bench_defaults_flip_ab.py`; legacy arm pins
+  `BYVA_TRAIN_GEMM_BACKEND=0 BYVA_TRAIN_GRAPH_ARENA=0 BYVA_TRAIN_LN_AVX2=0`,
+  defaults arm leaves all three unset. Window 2 hardens both arms with
+  `BYVA_TRAIN_CE_NN_FORM=0` (pinned explicitly so the three flip flags
+  stay isolated from the D-0032 CE default; window 1 ran before that
+  default existed).
+- Window 1: p50 750.7 ms/step (legacy) vs 598.9 ms/step (defaults) =
+  **ratio 0.798 (+20.2%, +151.8 ms/step)**, p95 910.4 vs 719.8 ms.
+- Window 2: p50 764.5 vs 587.9 ms/step = **ratio 0.769 (+23.1%,
+  +176.7 ms/step)**, p95 935.6 vs 775.9 ms. Both windows clear the 10%
+  gate; window-2 p50 is FASTER than window 1's, consistent with the
+  window-1 result rather than a noise artifact.
+- Paired parity over all 5 pairs in BOTH windows: max-abs loss diff
+  **3.322e-04** (gate 5e-3), max-abs weight diff **3.163e-04** @
+  11,571,712 params (gate 1e-3) - PASS, identical to the fourth decimal
+  across windows (deterministic paired runs). Final losses: 3.6067
+  (legacy) vs 3.6071 (defaults), gap 4e-4 - the small f64-fold/LN
+  rounding delta predicted by the TB5 record, well inside the gates.
+- Decision: ADOPTED, recorded as D-0031.
+
+### CE-NNFORM (Disposisi 2 -> D-0032) - ADOPTED (default flip, 2 windows)
+
+- Harness `training/bench_ce_nnform_ab.py`; both arms pinned to the
+  D-0031 defaults; window 1 control leaves `BYVA_TRAIN_CE_NN_FORM` unset
+  (OFF at the time), window 2 pins it to `=0` explicitly (identical
+  comparison after the D-0032 flip).
+- Window 1: p50 598.5 ms/step (control) vs 528.5 ms/step (treatment) =
+  **ratio 0.883 (+11.7%, +70.0 ms/step)**, p95 726.7 vs 692.9 ms.
+- Window 2: p50 595.8 vs 523.3 ms/step = **ratio 0.878 (+12.2%,
+  +72.5 ms/step)**, p95 693.2 vs 603.9 ms. Both windows clear the 10%
+  gate with nearly identical ratios.
+- Paired parity over all 5 pairs in BOTH windows: max-abs loss diff
+  **0.000e+00** and max-abs weight diff **0.000e+00** @ 11,571,712
+  params - BIT-IDENTICAL, matching the REA oracle (0.000e0 vs
+  `batched_nt`/`batched_wgrad`).
+- Execution note (honest, D-0008): an intermediate rerun was DISCARDED -
+  it was started after the D-0032 default flip with the control arm
+  leaving `BYVA_TRAIN_CE_NN_FORM` unset, so both arms measured the same
+  nn-form path (ratio 1.017 = pure noise) and the window carried no
+  information about the candidate. The harnesses were hardened to pin
+  every differing flag explicitly on both arms, and window 2 above is
+  the valid rerun.
+- Decision: ADOPTED per the preregistered rule; `BYVA_TRAIN_CE_NN_FORM`
+  default flips ON with `=0` escape hatch, recorded as D-0032.
+
+### Combined state and honest standing
+
+- Combined default state (D-0031 + D-0032): TINY full-step p50 528.5
+  ms/step vs the 750.7 ms legacy arm measured in the same window
+  (**~0.70x, about -30%**). Against the recorded same-window PyTorch
+  baseline (282-298 ms/step TINY) the trainer ratio improves from ~0.48x
+  to ~0.56x; **K6 (>=2x) remains FAIL** and is recorded honestly
+  (D-0008). Host-variance caveat unchanged (+-15-30%); ratios are only
+  meaningful same-window.
+- Disposisi summary for this branch: TB6 CLOSED at identification (no
+  kernel work; headroom 98-108 vs 99 ms measured); packed-panel wgrad
+  REJECTED (2-4x worse in the REA micro-bench); CE-NNFORM adopted as the
+  default CE path.

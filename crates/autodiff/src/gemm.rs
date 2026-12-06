@@ -327,8 +327,9 @@ fn for_each_row_range_aligned(
 // faer GEMM backend (experiment, D-0022-safe: `faer` is a pure-Rust, MIT OR
 // Apache-2.0 crate; no C dependency enters the build). Compiled only under the
 // `faer-gemm` feature and activated at runtime with
-// `BYVA_TRAIN_GEMM_BACKEND=faer`; the default build contains none of this
-// code, so the shipped binary is byte-for-byte the legacy one.
+// `BYVA_TRAIN_GEMM_BACKEND` (default ON since D-0031, `=0` escape hatch);
+// the default build (without the feature) contains none of this code, so
+// the shipped binary is byte-for-byte the legacy one.
 //
 // Determinism (binding rule from `947bc83`): the parallel partition only
 // decides WHICH fixed-width output blocks a task visits. Block width is
@@ -357,17 +358,18 @@ mod faer_backend {
     /// order - a pure function of the shape.
     pub(super) const FAER_ROW_BLOCK: usize = 128;
 
-    static FAER_GEMM: AtomicBool = AtomicBool::new(false);
+    static FAER_GEMM: AtomicBool = AtomicBool::new(true);
     static FAER_GEMM_INIT: OnceLock<()> = OnceLock::new();
 
-    /// Runtime gate: requires the `faer-gemm` feature (compile time) AND
-    /// `BYVA_TRAIN_GEMM_BACKEND=faer` (run time). Plain atomic + OnceLock
-    /// (same pattern as `BF16_PROBS`) so tests can toggle without
-    /// process-env races.
+    /// Runtime gate: requires the `faer-gemm` feature (compile time). Default
+    /// ON since D-0031 (preregistered defaults-flip, 2026-12-07); the legacy
+    /// scalar backend stays reachable as an escape hatch via
+    /// `BYVA_TRAIN_GEMM_BACKEND=0`. Plain atomic + OnceLock (same pattern as
+    /// `BF16_PROBS`) so tests can toggle without process-env races.
     pub(super) fn faer_gemm_enabled() -> bool {
         FAER_GEMM_INIT.get_or_init(|| {
-            if std::env::var("BYVA_TRAIN_GEMM_BACKEND").ok().as_deref() == Some("faer") {
-                FAER_GEMM.store(true, Ordering::Relaxed);
+            if std::env::var("BYVA_TRAIN_GEMM_BACKEND").ok().as_deref() == Some("0") {
+                FAER_GEMM.store(false, Ordering::Relaxed);
             }
         });
         FAER_GEMM.load(Ordering::Relaxed)
@@ -567,13 +569,88 @@ mod faer_backend {
         });
         true
     }
+
+    /// faer path for [`super::ce_logits_nn_form`]: computes
+    /// `probs[m, n] = hidden[m, k] x table[n, k]^T` as the nn product
+    /// `table[n, k] x hidden^T[k, m]` whose dst, viewed column-major
+    /// `[n, m]` with col_stride `n`, IS the row-major `probs` buffer - the
+    /// logits land in their production layout with all three operands read
+    /// contiguously. Parallelism is `Par::rayon(parallel_threads())` so the
+    /// forced-width contract is genuinely exercised; per-element
+    /// contraction order is fixed (output-partitioned parallelism only),
+    /// which the micro-bench oracle (bit-identical to `batched_nt` at the
+    /// production shape) and the graph determinism tests assert.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ce_logits_nn_form(
+        out: &mut [f32],
+        hidden: &[f32],
+        table: &[f32],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> bool {
+        if m == 0 || n == 0 || k == 0 {
+            return true;
+        }
+        debug_assert_eq!(out.len(), m * n);
+        debug_assert_eq!(hidden.len(), m * k);
+        debug_assert_eq!(table.len(), n * k);
+        let dst = MatMut::from_column_major_slice_with_stride_mut(out, n, m, n);
+        let lhs = MatRef::from_row_major_slice(table, n, k);
+        let rhs = MatRef::from_column_major_slice_with_stride(hidden, k, m, k);
+        matmul(
+            dst,
+            Accum::Replace,
+            lhs,
+            rhs,
+            1.0_f32,
+            Par::rayon(parallel_threads()),
+        );
+        true
+    }
+
+    /// faer path for [`super::ce_gtable_nn_form`]: computes
+    /// `gtable[n, k] = probs^T x h_scaled` as the nn product
+    /// `h_scaled^T[k, m] x probs[m, n]` whose dst, viewed column-major
+    /// `[k, n]` with row_stride 1, IS the row-major `gtable` buffer. The
+    /// big `probs` operand is the rhs read as contiguous rows - the
+    /// strided-lhs gather that dominates the wgrad form never happens. Same
+    /// parallelism/determinism contract as [`Self::ce_logits_nn_form`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ce_gtable_nn_form(
+        gtable: &mut [f32],
+        probs: &[f32],
+        h_scaled: &[f32],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> bool {
+        if m == 0 || n == 0 || k == 0 {
+            return true;
+        }
+        debug_assert_eq!(gtable.len(), n * k);
+        debug_assert_eq!(probs.len(), m * n);
+        debug_assert_eq!(h_scaled.len(), m * k);
+        let dst = MatMut::from_column_major_slice_mut(gtable, k, n);
+        let lhs = MatRef::from_column_major_slice_with_stride(h_scaled, k, m, k);
+        let rhs = MatRef::from_row_major_slice(probs, m, n);
+        matmul(
+            dst,
+            Accum::Replace,
+            lhs,
+            rhs,
+            1.0_f32,
+            Par::rayon(parallel_threads()),
+        );
+        true
+    }
 }
 
 /// Diagnostic/test hook (feature `faer-gemm`): crate-wide toggle for the
 /// faer GEMM backend so the graph-level A/B tests can flip it without
 /// process-env races (same spirit and pattern as
 /// [`crate::set_forced_parallel_threads`]). Test builds only - production
-/// activation is the `BYVA_TRAIN_GEMM_BACKEND=faer` environment variable.
+/// defaults ON since D-0031 (`BYVA_TRAIN_GEMM_BACKEND=0` escape hatch).
 #[doc(hidden)]
 #[cfg(all(test, feature = "faer-gemm"))]
 pub fn set_faer_gemm_backend_for_test(on: bool) {
@@ -2207,6 +2284,59 @@ pub(super) fn batched_wgrad(
         }
     });
     true
+}
+
+/// CE nn-form logits kernel (flag `BYVA_TRAIN_CE_NN_FORM`, preregistered in
+/// `docs/TRANSFORMER_BLOCK_AUDIT.md`, 2026-12-07): the tied-CE forward
+/// logits `probs[m, n] = hidden[m, k] x table[n, k]^T` computed as an nn
+/// product whose dst IS the row-major `probs` buffer (layout-equivalent
+/// view). faer tier only; returning `false` keeps every legacy path
+/// reachable (flag off, feature off, or backend off).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ce_logits_nn_form(
+    out: &mut [f32],
+    hidden: &[f32],
+    table: &[f32],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> bool {
+    #[cfg(feature = "faer-gemm")]
+    {
+        if faer_backend::faer_gemm_enabled()
+            && faer_backend::ce_logits_nn_form(out, hidden, table, m, n, k)
+        {
+            return true;
+        }
+    }
+    let _ = (out, hidden, table, m, n, k);
+    false
+}
+
+/// CE nn-form gtable kernel (same gate as [`ce_logits_nn_form`]): the
+/// tied-CE backward `gtable[n, k] = probs^T x h_scaled` computed as an nn
+/// product whose dst IS the row-major `gtable` buffer, with the big `probs`
+/// operand streamed as contiguous rhs rows (the wgrad form's strided-lhs
+/// gather is the measured deficit). faer tier only.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ce_gtable_nn_form(
+    gtable: &mut [f32],
+    probs: &[f32],
+    h_scaled: &[f32],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> bool {
+    #[cfg(feature = "faer-gemm")]
+    {
+        if faer_backend::faer_gemm_enabled()
+            && faer_backend::ce_gtable_nn_form(gtable, probs, h_scaled, m, n, k)
+        {
+            return true;
+        }
+    }
+    let _ = (gtable, probs, h_scaled, m, n, k);
+    false
 }
 
 /// Fixed column-block width of the fused tied-CE backward (Path F1,

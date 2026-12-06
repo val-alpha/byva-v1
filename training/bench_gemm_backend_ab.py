@@ -140,7 +140,7 @@ def run_arm(binary: Path, shards_dir: Path, workdir: Path, arm: str, steps: int)
     if arm == "faer":
         env["BYVA_TRAIN_GEMM_BACKEND"] = "faer"
     else:
-        env.pop("BYVA_TRAIN_GEMM_BACKEND", None)
+        env["BYVA_TRAIN_GEMM_BACKEND"] = "0"
     command = [
         str(binary), "train",
         "--shards", str(shards_dir),

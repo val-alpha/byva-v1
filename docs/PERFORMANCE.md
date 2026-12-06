@@ -1030,3 +1030,49 @@ bookkeeping bucket) by execution. The 10% default-flip bar remains unmet;
 the params-to-leaf copy (46 MB) and the graph drop cycle (~17.6 ms) stay in
 the backlog (ownership refactor / op-level pooling). See
 `training/bench_tb45_ab.py` and `docs/TRANSFORMER_BLOCK_AUDIT.md`.
+
+## Defaults flip + CE nn-form A/Bs - ADOPTED AS DEFAULTS (2026-12-07, D-0031/D-0032)
+
+Both preregistered A/Bs (protocol identical to the TB45 window: interleaved
+5 pairs x 40 steps, TINY config, seed 1, shared release binary with
+`faer-gemm`, per-arm env pinned explicitly; host AVX-512, 5 cores,
+`parallel_threads()`=4). Full protocol and per-pair numbers in
+`docs/TRANSFORMER_BLOCK_AUDIT.md` ("TB6 chain A/B results and adoption
+record") and in the committed result JSONs under
+`training/research/tb6_ce_nnform/`.
+
+| A/B | window | control p50 | treatment p50 | ratio | parity (loss / weight @ 11,571,712 params) | decision |
+|---|---|---|---|---|---|---|
+| defaults flip (`bench_defaults_flip_ab.py`; legacy `=0` x3 vs unset) | 1 | 750.7 ms | 598.9 ms | **0.798 (+20.2%)** | 3.322e-04 / 3.163e-04 PASS | ADOPTED (D-0031) |
+| defaults flip (window 2, CE_NN_FORM pinned `=0` both arms) | 2 | 764.5 ms | 587.9 ms | **0.769 (+23.1%)** | 3.322e-04 / 3.163e-04 PASS | ADOPTED (D-0031) |
+| CE nn-form (`bench_ce_nnform_ab.py`; D-0031 defaults vs +`BYVA_TRAIN_CE_NN_FORM=1`) | 1 | 598.5 ms | 528.5 ms | **0.883 (+11.7%)** | 0.000e+00 / 0.000e+00 (BIT-IDENTICAL) | ADOPTED (D-0032) |
+| CE nn-form (window 2, control pinned `=0`) | 2 | 595.8 ms | 523.3 ms | **0.878 (+12.2%)** | 0.000e+00 / 0.000e+00 (BIT-IDENTICAL) | ADOPTED (D-0032) |
+
+Both A/Bs were run as two independent windows (2x verification standard);
+window 2 hardens the arm pinning (`BYVA_TRAIN_CE_NN_FORM` explicit on both
+arms) after an intermediate discarded window showed that an unpinned
+control arm silently inherits the new default (recorded honestly in
+`docs/TRANSFORMER_BLOCK_AUDIT.md`).
+
+Combined default state after both decisions: TINY full-step p50 **528.5
+ms/step** vs 750.7 ms legacy same-window (~0.70x, about -30%). Against the
+recorded same-window PyTorch baseline (282-298 ms/step) the trainer ratio
+improves from ~0.48x to ~0.56x; **K6 (>=2x) remains FAIL** (D-0008).
+
+Defaults as of D-0031/D-0032 (all with `=0` escape hatches restoring the
+pre-flip path bit-for-bit):
+
+- `BYVA_TRAIN_GEMM_BACKEND`: default ON (faer backend under the
+  `faer-gemm` feature); `=0` restores the legacy handwritten kernels.
+- `BYVA_TRAIN_GRAPH_ARENA`: default ON (TB4 persistent arena); `=0`
+  restores per-step fresh allocation.
+- `BYVA_TRAIN_LN_AVX2`: default ON (TB5 AVX2 LayerNorm); `=0` restores the
+  scalar f64 path.
+- `BYVA_TRAIN_CE_NN_FORM`: default ON (D-0032 nn-form tied-CE GEMMs);
+  `=0` restores the blocked `batched_nt`/`batched_wgrad` path.
+
+Harness note (D-0031 consequence): new A/B harnesses must pin BOTH arms
+explicitly; `bench_gemm_backend_ab.py`'s control arm now pins
+`BYVA_TRAIN_GEMM_BACKEND=0` (its historical no-env control would otherwise
+measure the new default). Harnesses that pinned arms explicitly
+(`bench_tb45_ab.py`, `bench_softmax_ilp4_ab.py`) are unaffected.

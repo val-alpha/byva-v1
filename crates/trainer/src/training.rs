@@ -99,19 +99,20 @@ impl Optimizer {
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-static GRAPH_ARENA: AtomicBool = AtomicBool::new(false);
+static GRAPH_ARENA: AtomicBool = AtomicBool::new(true);
 static GRAPH_ARENA_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
-/// Runtime gate for the TB4 graph-arena path: `BYVA_TRAIN_GRAPH_ARENA=1`
-/// routes `train_step` through persistent per-spec leaf buffers and a
-/// persistent flat grads buffer written in place. Plain atomic + OnceLock
+/// Runtime gate for the TB4 graph-arena path: persistent per-spec leaf
+/// buffers and a persistent flat grads buffer written in place. Default ON
+/// since D-0031 (preregistered defaults-flip, 2026-12-07); the per-step
+/// fresh-allocation path stays bit-for-bit reachable as an escape hatch via
+/// `BYVA_TRAIN_GRAPH_ARENA=0`. Plain atomic + OnceLock
 /// (same pattern as the autodiff `BF16_PROBS` gate) so tests can toggle
-/// without process-env races. Default OFF, which keeps the per-step
-/// fresh-allocation path bit-for-bit.
+/// without process-env races.
 fn graph_arena_enabled() -> bool {
     GRAPH_ARENA_INIT.get_or_init(|| {
-        if std::env::var("BYVA_TRAIN_GRAPH_ARENA").ok().as_deref() == Some("1") {
-            GRAPH_ARENA.store(true, Ordering::Relaxed);
+        if std::env::var("BYVA_TRAIN_GRAPH_ARENA").ok().as_deref() == Some("0") {
+            GRAPH_ARENA.store(false, Ordering::Relaxed);
         }
     });
     GRAPH_ARENA.load(Ordering::Relaxed)
@@ -1231,6 +1232,7 @@ mod arena_tests {
 
     #[test]
     fn graph_arena_path_is_bit_identical_to_legacy() {
+        set_graph_arena_for_test(false);
         let (loss_legacy, params_legacy) = run_steps(6);
         set_graph_arena_for_test(true);
         let (loss_arena, params_arena) = run_steps(6);
