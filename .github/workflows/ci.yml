@@ -19,6 +19,16 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check no em-dash in tracked files
+        shell: bash
+        run: |
+          emdash=$(printf '\342\200\224')
+          matches=$(git grep -n "$emdash" -- . ':(exclude)training/research/hybrid_adamw/parity300.log' || true)
+          if [ -n "$matches" ]; then
+            echo "$matches"
+            echo "Em-dash (U+2014) found. Use a comma, colon, parentheses, or a new sentence instead."
+            exit 1
+          fi
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
         with:

@@ -1,11 +1,11 @@
-# Related Work — external performance research notes
+# Related Work: external performance research notes
 
 Status: external research notes from Exa-aided searches (2026-12-06), added
 2026-12-07. Verification level is mixed and recorded per entry: two primary
 sources (arXiv abstracts, PyTorch PR metadata) were independently re-verified
 on 2026-12-07 via direct fetches; the remaining entries are second-hand
 results from search and are marked accordingly. Per D-0008, these notes
-contain no byva measurements — they only collect external evidence used to
+contain no byva measurements, they only collect external evidence used to
 justify preregistration candidates.
 
 ## 1. Why PyTorch CPU is fast where byva is slow (K6 gap)
@@ -34,7 +34,7 @@ for the technique is valid; citing them as merged upstream behavior is not.
 Consistency with byva's own record: our TB3 single-pass online softmax
 variant measured *slower* than the 2-pass unroll-x4 kernel and the f32-fold
 variant failed the accuracy gate (PERFORMANCE.md, 2026-12-04); the published
-1.3x online-softmax ceiling is consistent with that outcome — the remaining
+1.3x online-softmax ceiling is consistent with that outcome, the remaining
 headroom is structural (f64 widening + two passes over the 128 MB cache),
 which motivates the preregistered TB6 candidate (cache-blocked 2-pass
 softmax, per #64726's technique).
@@ -83,7 +83,7 @@ re-verified; recorded as leads, not claims.
 ## 4. Conclusion for byva's roadmap
 
 No surveyed library or claim demonstrates beating PyTorch 2.x CPU on
-full-model *training* with a large tied vocabulary — the closest external
+full-model *training* with a large tied vocabulary, the closest external
 wins are single-kernel (attention SDPA, softmax+top-k fusion), f64 GEMM, or
 inference-only. byva's remaining K6 deficit (~0.48x, i.e. ~2x slower) is
 therefore best attacked where the primary evidence points: the tied-CE

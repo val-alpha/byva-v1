@@ -3,7 +3,7 @@
 // (zero copy, via data_ptr). Math matches torch.optim.AdamW (decoupled weight
 // decay, bias correction).
 //
-// NOTE: intentionally NOT part of the cargo workspace — reference artifact
+// NOTE: intentionally NOT part of the cargo workspace; reference artifact
 // for the hybrid-step research documented in README.md.
 //
 // Build:

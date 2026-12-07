@@ -38,7 +38,7 @@ Position-a frequency across the 240 tool rows (audit output):
 | pos b | 20 | 26 | 18 | 20 | 22 | 18 | 20 | 22 | 16 | 24 | 18 | 16 |
 
 - Skew: operand **8 appears 32x in position a** vs operand **6 only 12x**
-  (2.7x ratio) — an artifact of `random.Random(11)` rejection sampling, not a
+  (2.7x ratio), an artifact of `random.Random(11)` rejection sampling, not a
   design choice. The memory suspicion "operand 9 terlalu sering" is
   **disproven**: 9 is at 20/16, near the mean.
 - Skew alone does not explain held-out failure, but it wastes capacity on
@@ -46,13 +46,13 @@ Position-a frequency across the 240 tool rows (audit output):
 
 ### 3. Reversed twins force order binding (keep this property)
 
-- **32/60 add pairs and 24/60 multiply pairs also appear reversed** — i.e.
+- **32/60 add pairs and 24/60 multiply pairs also appear reversed**, i.e.
   both (a,b) and (b,a) exist with the same template, so the SAME prompt
   surface "N op M" maps to two different calls depending on order.
 - Order relation: add 56/8/56 (a<b/a==b/a>b), multiply 56/12/52. Only 20
   a==b rows total.
 - This is pedagogically correct (the call must match prompt order even for a
-  commutative operation) and we should KEEP it — but it makes memorization
+  commutative operation) and we should KEEP it, but it makes memorization
   harder, increasing the need for actual copy behavior.
 
 ### 4. Prompt order and call order are perfectly consistent

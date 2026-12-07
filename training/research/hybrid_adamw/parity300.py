@@ -6,7 +6,7 @@ batch every step, so trajectories are directly comparable. We track:
   - loss_torch / loss_hybrid every 25 steps
   - max abs param diff every 50 steps
 
-Recorded output: parity300.log (300 steps, single deterministic batch —
+Recorded output: parity300.log (300 steps, single deterministic batch,
 memorization regime; see README.md caveats).
 """
 import ctypes

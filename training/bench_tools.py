@@ -4,7 +4,7 @@ Protocol (runtime-valid small model, CPU, end to end via `byva-cli`), D-0027:
 
 1. Base run:  `byva-cli train` on the synthetic bilingual corpus at small
    dims with `--seq-len 160` (tool conversations are longer than chat).
-2. SFT run:   `byva-cli sft --tools` — the built-in tool-behavior dataset
+2. SFT run:   `byva-cli sft --tools`: the built-in tool-behavior dataset
    (identity + bilingual arithmetic tool calls over the `<|tools|>` /
    `<|call|>` / `<|result|>` control tokens + direct-answer examples that
    must not call a tool), upsampled by `--repeat`.

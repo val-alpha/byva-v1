@@ -1,6 +1,6 @@
-# Proposal: Path F — Fused Tied-CE Backward (Column-Partitioned, Cache-Resident)
+# Proposal: Path F, Fused Tied-CE Backward (Column-Partitioned, Cache-Resident)
 
-Status: **EXECUTED — F1 NON-WIN, Path F1 closed (2026-12-04)**. The F1 kernel
+Status: **EXECUTED, F1 NON-WIN, Path F1 closed (2026-12-04)**. The F1 kernel
 ships behind `BYVA_TRAIN_FUSED_CE=1` (default OFF, same disposition as the
 Path P bf16 cache) and the A/B record below was produced with the
 decision rule agreed BEFORE the experiment. Decisions referenced:
@@ -21,11 +21,11 @@ TINY-parity model flags, seed 1, paired full-precision checkpoint diff over
 | A legacy blocked | 765.5 | 876.8 | 3.6067 (identical x5) |
 | B fused columns | 798.0 | 932.4 | 3.6060 (identical x5) |
 
-- p50 ratio fused/legacy: **1.042** (+32.5 ms/step) — per-pair mixed
+- p50 ratio fused/legacy: **1.042** (+32.5 ms/step), per-pair mixed
   (legacy faster in 4/5 pairs), entirely inside the box noise band
   (+-15-30%): **no measurable win**.
 - Paired parity: worst max-abs loss diff **7.040e-04** (gate 5e-3, PASS);
-  worst max-abs weight diff **1.054e-03** vs gate 1e-3 — **marginal FAIL**
+  worst max-abs weight diff **1.054e-03** vs gate 1e-3, **marginal FAIL**
   (f32 accumulation-order divergence over 40 un-warmed steps at lr 1e-3;
   recorded as-is, no gate relaxation).
 - Decision (rule branch 3, with branch 2 also failing on speed):
@@ -37,7 +37,7 @@ TINY-parity model flags, seed 1, paired full-precision checkpoint diff over
   shape.
 
 Post-experiment interpretation (not a result): the fused ghidden pass packs
-`probs[rb, j0:j1]` into contiguous panels before the nn kernel — that copy
+`probs[rb, j0:j1]` into contiguous panels before the nn kernel, that copy
 (~128 MB per full sweep) likely cancels the transpose savings the design
 projected for gtable. A strided-input nn kernel could remove the copy, but
 that is a new kernel family (F2 territory) and the marginal parity miss plus
@@ -79,7 +79,7 @@ resident in cache.
 
 ## Design space (three variants, ordered by cost)
 
-### F1 — Column-partitioned fused backward (proposed first step)
+### F1: Column-partitioned fused backward (proposed first step)
 
 Keep the forward exactly as is (logits `nt` + softmax sweep + f32 probs
 cache). Restructure ONLY the backward into one column-partitioned sweep over
@@ -96,7 +96,7 @@ for each vocab column block [j0, j1):          # disjoint, fixed-size blocks
 
 Wins, each measured separately in earlier slices:
 1. Eliminates the 128 MB tall-m transpose materialization (~26–33 ms, slice 9
-   decomposition) — gtable blocks are computed directly as outer products.
+   decomposition), gtable blocks are computed directly as outer products.
 2. Merges two full probs passes into one (saves one 128 MB read).
 3. Disjoint gtable output per block removes the RMW write-allocate storm over
    the full 32 MB gtable per partition.
@@ -106,11 +106,11 @@ Wins, each measured separately in earlier slices:
 Same family as the proven `nt_columns` kernel (slice 7, 1.35x on the nt
 kernel): column partitioning with fixed block widths.
 
-### F2 — Recompute-softmax backward (no probs cache at all)
+### F2: Recompute-softmax backward (no probs cache at all)
 
 Same loop as F1, but P_block is not read from a cache: logits for the column
 block are recomputed as `hidden x T_block^T` (hidden is n x d = 1 MB, re-read
-once per block — 8 MB total, cheap), then `exp(logit - max)` using the
+once per block, 8 MB total, cheap), then `exp(logit - max)` using the
 cached per-row stats. P_block exists only in L2/L3 for the duration of the
 block. Saves the entire 128 MB probs materialization (one write + one read)
 in addition to F1's wins.
@@ -121,7 +121,7 @@ partitioning changes the n/n-task mapping, not the k order), so probs values
 match the current path exactly; only the gtable/ghidden accumulation order
 over rows changes. Parity gate 5e-3/1e-3 applies (same as the AVX-512 tier).
 
-### F3 — Full online-softmax (Flash-style) forward+backward (deferred)
+### F3: Full online-softmax (Flash-style) forward+backward (deferred)
 
 Single fused pass: running max/sum rescale over column blocks in the forward,
 probs never stored, backward recomputes. Largest change; the forward rounding
@@ -172,7 +172,7 @@ Decision rule (agreed before running, per D-0008 discipline):
 
 Honest ceiling note: the CE pair is ~245 ms of ~806 ms; even a perfect fusion
 (removing the transpose ~30 ms + one probs pass + RMW savings) plausibly
-lands ~0.65–0.70 s/step (~0.45–0.55x PyTorch) — better, but **K6 (>= 2x
+lands ~0.65–0.70 s/step (~0.45–0.55x PyTorch), better, but **K6 (>= 2x
 PyTorch) is NOT expected to PASS from Path F alone**. The realistic success
 criterion is removing the structural-floor blocker and re-ranking what is
 next (attention/FFN path, or F3). This proposal does not promise K6.
@@ -186,8 +186,8 @@ next (attention/FFN path, or F3). This proposal does not promise K6.
 ## Effort estimate
 
 - F1: gemm.rs new column-block backward kernels + graph.rs dispatcher wiring
-  + flag + determinism tests + harness — roughly one working session
+  + flag + determinism tests + harness, roughly one working session
   (comparable to the bf16 A/B slice, which was one commit `920f931`).
 - F2: adds a logits-recompute kernel per block (a `nt` variant writing only
-  a P_block-sized tile) — one further increment on top of F1.
-- F3: new forward node + graph semantics — separate proposal if ever needed.
+  a P_block-sized tile), one further increment on top of F1.
+- F3: new forward node + graph semantics, separate proposal if ever needed.
