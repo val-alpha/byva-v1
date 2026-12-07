@@ -1,27 +1,35 @@
 """Tests for the EXPERIMENTAL rust AdamW backend (training/rust_adamw.py).
 
-Skipped entirely when no rustc toolchain is available (the cdylib cannot be
-built); CI installs Rust so the tests run there.
+Skipped when PyTorch is not installed (data-pipeline CI job) or when no
+rustc toolchain is available (the cdylib cannot be built); CI installs
+Rust so the tests run there.
 """
 
 import math
+import shutil
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-import torch
-
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from rust_adamw import RustAdamW, build_library  # noqa: E402
-from train import ModelConfig, load_checkpoint, save_checkpoint, train  # noqa: E402
-import shutil  # noqa: E402
+try:
+    import torch
+
+    from rust_adamw import RustAdamW, build_library
+    from train import ModelConfig, load_checkpoint, train
+
+    TORCH_AVAILABLE = True
+except ImportError:
+    TORCH_AVAILABLE = False
 
 RUSTC_AVAILABLE = shutil.which("rustc") is not None
 
 
-@unittest.skipUnless(RUSTC_AVAILABLE, "rustc toolchain not available")
+@unittest.skipUnless(
+    TORCH_AVAILABLE and RUSTC_AVAILABLE, "torch or rustc toolchain not available"
+)
 class TestRustAdamWKernel(unittest.TestCase):
     def test_build_library_produces_so(self):
         path = build_library()
@@ -74,7 +82,7 @@ class TestRustAdamWKernel(unittest.TestCase):
         )
 
     def test_train_loop_smoke_checkpoint_resume(self):
-        from train import smoke_token_stream, make_sequences
+        from train import make_sequences, smoke_token_stream
 
         config = ModelConfig(vocab_size=32768, d_model=32, n_layers=1, n_heads=2,
                              ffn_hidden=64, max_seq_len=64)
