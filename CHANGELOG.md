@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- P2 graph-glue bundle measured and closed as FAIL/mixed (D-0008,
+  2026-12-07): REA level-1 + level-2 attribution decomposed the TB7
+  residual bucket (trainer-loop glue only ~45-50 ms/~8-9%; propagate
+  bookkeeping ~= 0; largest glue item = `Graph::reshape` copying every
+  input TWICE, 64 calls/step = 44.6-53.6 ms/step). One opt-in mechanism
+  implemented exactly as preregistered -
+  `BYVA_TRAIN_RESHAPE_SINGLE_COPY=1` (move the already-fresh
+  `Tensor::reshape` buffer into the node instead of copying it again;
+  bit-identical by construction). Interleaved A/B (5 pairs x 40 steps
+  TINY seed 1, shared binary, all flags pinned on both arms, two
+  windows): parity BIT-IDENTICAL (0.000e+00 / 0.000e+00, 11,571,712
+  params, both windows) but p50 ratios 0.903 / 0.955 (-9.7% / -4.5%) -
+  below the preregistered 10% both-windows gate. Flag stays opt-in
+  (default OFF), nothing reverted; new harness
+  `training/bench_p2_glue_ab.py` and result JSONs under
+  `training/research/p2_glue/`.
 - P1 CE-chain bundle measured and closed as FAIL (D-0008, 2026-12-07):
   two opt-in mechanisms implemented exactly as preregistered -
   `BYVA_TRAIN_CE_PROBS_ARENA=1` (bounded global pool for the ~128 MB

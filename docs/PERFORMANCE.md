@@ -1112,3 +1112,20 @@ weight, 11,571,712 params, both windows) but p50 ratios 0.953 / 0.972
 both windows. **Disposition FAIL per D-0008**: flags stay opt-in, no
 default flip, nothing reverted. Result JSONs under
 `training/research/p1_ce_bundle/`.
+
+## P2 graph-glue bundle - FAIL/mixed, flag opt-in (2026-12-07)
+
+REA level-1 + level-2 attribution (temporary env-gated instrument,
+removed before commit; full tables in `TRANSFORMER_BLOCK_AUDIT.md`)
+decomposed the TB7 residual bucket: trainer-loop glue is only ~45-50 ms
+(~8-9%), propagate bookkeeping ~= 0, and the largest glue item is
+`Graph::reshape` copying every input TWICE (64 reshape calls/step =
+44.6-53.6 ms/step). Preregistered P2 mechanism: `BYVA_TRAIN_RESHAPE_SINGLE_COPY`
+(opt-in, default OFF) moves the already-fresh buffer instead of copying
+it again - bit-identical by construction. A/B (5 pairs x 40 steps TINY
+seed 1, both arms fully pinned, 2 windows): ratios 0.903 (-9.7%) and
+0.955 (-4.5%), parity BIT-IDENTICAL (0.000e+00 loss / 0.000e+00 weight,
+11,571,712 params, both windows). **Disposition FAIL/mixed per D-0008**:
+window 1 PARTIAL, window 2 NON-WIN, below the 10% both-windows gate at
+this host's variance. Flag stays opt-in, no default flip, nothing
+reverted. Result JSONs under `training/research/p2_glue/`.
