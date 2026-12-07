@@ -1099,3 +1099,16 @@ preregistration"):
 - Preregistered for next session: P1 CE-chain bundle (probs arena reuse
   `BYVA_TRAIN_CE_PROBS_ARENA` + gtable kernel study) and P2 residual
   bundle; both under the standing 10% + parity gate.
+
+## P1 CE-chain bundle - FAIL, flags opt-in (2026-12-07)
+
+Preregistered P1 bundle (`BYVA_TRAIN_CE_PROBS_ARENA` +
+`BYVA_TRAIN_GTABLE_ROW_MAJOR`, both default OFF; preregistration and
+full table in `TRANSFORMER_BLOCK_AUDIT.md`): interleaved A/B, 5 pairs
+x 40 steps TINY seed 1, shared release binary, all flags pinned on both
+arms, two windows. Parity BIT-IDENTICAL (0.000e+00 loss / 0.000e+00
+weight, 11,571,712 params, both windows) but p50 ratios 0.953 / 0.972
+(-4.7% / -2.8%) - below the 10% gate and below the 5% PARTIAL band in
+both windows. **Disposition FAIL per D-0008**: flags stay opt-in, no
+default flip, nothing reverted. Result JSONs under
+`training/research/p1_ce_bundle/`.

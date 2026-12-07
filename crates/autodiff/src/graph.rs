@@ -236,6 +236,81 @@ fn bf16_probs_enabled() -> bool {
     BF16_PROBS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Probs-arena experiment gate (P1 CE-chain bundle, preregistered in
+/// `docs/TRANSFORMER_BLOCK_AUDIT.md`): `BYVA_TRAIN_CE_PROBS_ARENA=1` takes
+/// the blocked-CE probability cache from a bounded global pool instead of
+/// allocating ~128 MB per step (the step's graph drops the cache, so the
+/// drop-recycle amortizes the allocation across steps). Default OFF; plain
+/// atomic + OnceLock (same pattern as `BF16_PROBS`) so tests can toggle
+/// without process-env races.
+static PROBS_ARENA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PROBS_ARENA_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn probs_arena_enabled() -> bool {
+    PROBS_ARENA_INIT.get_or_init(|| {
+        if std::env::var("BYVA_TRAIN_CE_PROBS_ARENA").ok().as_deref() == Some("1") {
+            PROBS_ARENA.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    PROBS_ARENA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+fn set_probs_arena_for_test(on: bool) {
+    PROBS_ARENA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Bounded pool capacity and recycle threshold (f32 cells). Only buffers of
+/// at least `PROBS_POOL_MIN_CELLS` (~64 MB) are recycled, so small CE
+/// fixtures and non-production shapes never pin pool memory; at most
+/// `PROBS_POOL_MAX` buffers live in the pool (2 x ~134 MB at the TINY shape,
+/// well inside the host budget).
+const PROBS_POOL_MAX: usize = 2;
+const PROBS_POOL_MIN_CELLS: usize = 16_000_000;
+
+static PROBS_POOL: std::sync::OnceLock<std::sync::Mutex<Vec<Vec<f32>>>> =
+    std::sync::OnceLock::new();
+
+fn probs_pool() -> &'static std::sync::Mutex<Vec<Vec<f32>>> {
+    PROBS_POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// An f32 probability buffer that recycles itself into [`PROBS_POOL`] on
+/// drop when it was created under the arena flag and is large enough to be
+/// worth pooling. Contents are never read before being fully overwritten
+/// (the logits GEMM runs `Accum::Replace` and the softmax sweep writes every
+/// row), so a recycled buffer is bit-identical to a fresh zeroed one.
+#[derive(Clone, Debug)]
+struct PooledBuf {
+    buf: Vec<f32>,
+    pooled: bool,
+}
+
+impl Drop for PooledBuf {
+    fn drop(&mut self) {
+        if !self.pooled || self.buf.len() < PROBS_POOL_MIN_CELLS {
+            return;
+        }
+        let mut pool = probs_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pool.len() < PROBS_POOL_MAX {
+            pool.push(std::mem::take(&mut self.buf));
+        }
+    }
+}
+
+fn probs_pool_take(len: usize) -> Vec<f32> {
+    let mut pool = probs_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(index) = pool.iter().position(|buf| buf.len() == len) {
+        return pool.swap_remove(index);
+    }
+    drop(pool);
+    vec![0.0f32; len]
+}
+
 /// Fused tied-CE backward experiment gate (D-0022 Path F1 A/B,
 /// `docs/PATH_F_FUSED_CE_PROPOSAL.md`): `BYVA_TRAIN_FUSED_CE=1` routes the
 /// blocked f32 backward through the column-partitioned cache-resident
@@ -350,7 +425,7 @@ fn quantize_bf16(value: f32) -> u16 {
 /// default, bf16 (`u16` bit patterns) under the bf16-probs experiment flag.
 #[derive(Clone, Debug)]
 enum CachedProbs {
-    F32(Arc<Vec<f32>>),
+    F32(Arc<PooledBuf>),
     Bf16(Arc<Vec<u16>>),
 }
 
@@ -375,7 +450,13 @@ fn ce_forward(
             let quantized: Vec<u16> = probs.iter().map(|&value| quantize_bf16(value)).collect();
             (rows, Some(CachedProbs::Bf16(Arc::new(quantized))))
         } else {
-            (rows, Some(CachedProbs::F32(Arc::new(probs))))
+            (
+                rows,
+                Some(CachedProbs::F32(Arc::new(PooledBuf {
+                    buf: probs,
+                    pooled: probs_arena_enabled(),
+                }))),
+            )
         }
     } else {
         (
@@ -403,7 +484,11 @@ fn ce_forward_blocked(
         // statistics run on the same fixed row partition. Rounding differs
         // from the axpy tier; determinism is preserved (fixed partition,
         // register-private accumulators).
-        let mut probs = vec![0.0f32; n * vocab];
+        let mut probs = if probs_arena_enabled() {
+            probs_pool_take(n * vocab)
+        } else {
+            vec![0.0f32; n * vocab]
+        };
         if !(ce_nn_form_enabled()
             && gemm::ce_logits_nn_form(&mut probs, hidden_data, table_data, n, vocab, d))
         {
@@ -437,7 +522,11 @@ fn ce_forward_blocked(
     }
     let mut table_t = vec![0.0f32; vocab * d];
     transpose_dt(&mut table_t, table_data, vocab, d);
-    let mut probs = vec![0.0f32; n * vocab];
+    let mut probs = if probs_arena_enabled() {
+        probs_pool_take(n * vocab)
+    } else {
+        vec![0.0f32; n * vocab]
+    };
     let mut rows = vec![
         CeRowStat {
             max: 0.0,
@@ -1878,9 +1967,11 @@ impl Graph {
         Ok(match probs {
             CachedProbs::F32(data) => {
                 if fused_ce_enabled() {
-                    ce_backward_fused_columns(hidden, table, targets, stats, row_scale, data, dims)
+                    ce_backward_fused_columns(
+                        hidden, table, targets, stats, row_scale, &data.buf, dims,
+                    )
                 } else {
-                    ce_backward_blocked(hidden, table, targets, stats, row_scale, data, dims)
+                    ce_backward_blocked(hidden, table, targets, stats, row_scale, &data.buf, dims)
                 }
             }
             CachedProbs::Bf16(data) => {
@@ -4518,7 +4609,7 @@ mod ce_nnform_tests {
         (threads, backend)
     }
 
-    fn fixture(n: usize, d: usize, vocab: usize) -> (Vec<f32>, Vec<f32>, Vec<u32>) {
+    pub(super) fn fixture(n: usize, d: usize, vocab: usize) -> (Vec<f32>, Vec<f32>, Vec<u32>) {
         let mut state = 0x2026_1207_5EED_u64;
         let mut next = move || {
             state = state
@@ -4532,7 +4623,7 @@ mod ce_nnform_tests {
         (hidden, table, targets)
     }
 
-    fn run_ce(
+    pub(super) fn run_ce(
         n: usize,
         d: usize,
         vocab: usize,
@@ -4614,5 +4705,287 @@ mod ce_nnform_tests {
         println!("ce_nnform worst ghidden diff {worst_g:.3e}, worst gtable diff {worst_t:.3e}");
         assert!(worst_g <= 1e-3, "ghidden deviates: {worst_g}");
         assert!(worst_t <= 1e-2, "gtable deviates: {worst_t}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P1 CE-chain bundle tests: the probs arena (PooledBuf + bounded pool) and
+// the gtable row-major-dst faer variant. Serializes on `THREAD_LOCK` (forced
+// thread width) and `TEST_HOOK_LOCK` (backend/nn-form flags) - lock order
+// THREAD_LOCK then TEST_HOOK_LOCK.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod probs_arena_tests {
+    use super::*;
+
+    fn lock_all() -> std::sync::MutexGuard<'static, ()> {
+        super::thread_determinism_tests::THREAD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The hook lock only exists with the `faer-gemm` feature; the arena
+    /// itself is feature-independent, so the guard is conditional.
+    #[cfg(feature = "faer-gemm")]
+    fn lock_hooks() -> std::sync::MutexGuard<'static, ()> {
+        crate::TEST_HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(not(feature = "faer-gemm"))]
+    fn lock_hooks() {}
+
+    /// Local copies of the CE fixture/driver: `ce_nnform_tests` (the shared
+    /// helpers' home) is gated behind the `faer-gemm` feature, while the
+    /// arena path is feature-independent and must be exercised in the
+    /// default build too.
+    fn fixture(n: usize, d: usize, vocab: usize) -> (Vec<f32>, Vec<f32>, Vec<u32>) {
+        let mut state = 0x2026_1207_5EED_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32 - 0.5
+        };
+        let hidden: Vec<f32> = (0..n * d).map(|_| next()).collect();
+        let table: Vec<f32> = (0..vocab * d).map(|_| next() * 0.25).collect();
+        let targets: Vec<u32> = (0..n).map(|i| (i * 7 % vocab) as u32).collect();
+        (hidden, table, targets)
+    }
+
+    fn run_ce(
+        n: usize,
+        d: usize,
+        vocab: usize,
+        hidden: &[f32],
+        table: &[f32],
+        targets: &[u32],
+    ) -> (u32, Vec<f32>, Vec<f32>) {
+        let dims = CeDims { n, d, vocab };
+        let (rows, probs) = ce_forward_blocked(hidden, table, targets, dims);
+        let row_scale: Vec<f64> = (0..n).map(|i| 1.0 + (i % 5) as f64 * 0.05).collect();
+        let (ghidden, gtable) =
+            ce_backward_blocked(hidden, table, targets, &rows, &row_scale, &probs, dims);
+        (rows[0].loss.to_bits() as u32, ghidden, gtable)
+    }
+
+    fn pool_len() -> usize {
+        probs_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    fn drain_pool() {
+        probs_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    #[test]
+    fn probs_pool_take_recycle_and_cap() {
+        let _t = lock_all();
+        let _h = lock_hooks();
+        drain_pool();
+        let len = PROBS_POOL_MIN_CELLS;
+
+        let mut first = PooledBuf {
+            buf: probs_pool_take(len),
+            pooled: true,
+        };
+        assert_eq!(first.buf.len(), len);
+        assert!(
+            first.buf.iter().all(|&v| v == 0.0),
+            "fresh pool buffer must be zeroed"
+        );
+        first.buf.iter_mut().for_each(|v| *v = 1.0);
+
+        let second = PooledBuf {
+            buf: probs_pool_take(len),
+            pooled: true,
+        };
+        assert_ne!(
+            first.buf.as_ptr(),
+            second.buf.as_ptr(),
+            "empty pool must hand out a fresh buffer"
+        );
+        assert!(
+            second.buf.iter().all(|&v| v == 0.0),
+            "fresh pool buffer must be zeroed"
+        );
+
+        drop(first);
+        drop(second);
+        assert_eq!(pool_len(), 2, "both pooled drops must recycle");
+
+        let third = PooledBuf {
+            buf: probs_pool_take(len),
+            pooled: true,
+        };
+        let fourth = PooledBuf {
+            buf: probs_pool_take(len),
+            pooled: true,
+        };
+        assert_eq!(pool_len(), 0, "take must drain the pool");
+        drop(third);
+        drop(fourth);
+        assert_eq!(pool_len(), 2);
+
+        let unpooled = PooledBuf {
+            buf: vec![1.0; len],
+            pooled: false,
+        };
+        drop(unpooled);
+        assert_eq!(pool_len(), 2, "unpooled buffers must never recycle");
+
+        let small = PooledBuf {
+            buf: vec![1.0; PROBS_POOL_MIN_CELLS - 1],
+            pooled: true,
+        };
+        drop(small);
+        assert_eq!(pool_len(), 2, "sub-threshold buffers must not recycle");
+
+        let overflow = PooledBuf {
+            buf: vec![1.0; len],
+            pooled: true,
+        };
+        drop(overflow);
+        assert_eq!(pool_len(), 2, "pool cap must be enforced");
+
+        drain_pool();
+        assert_eq!(pool_len(), 0);
+    }
+
+    /// With the arena flag on, the whole tied-CE forward/backward must stay
+    /// bit-identical to the flag-off path for every forced parallel width:
+    /// the logits GEMM runs `Accum::Replace` and the softmax sweep writes
+    /// every row, so a recycled buffer is indistinguishable from a fresh
+    /// zeroed allocation.
+    #[test]
+    fn probs_arena_flag_bit_identical_across_thread_counts() {
+        let _t = lock_all();
+        let _h = lock_hooks();
+        let (n, d, vocab) = (192usize, 64usize, 4096usize);
+        let (hidden, table, targets) = fixture(n, d, vocab);
+        set_probs_arena_for_test(false);
+        let baseline = run_ce(n, d, vocab, &hidden, &table, &targets);
+        set_probs_arena_for_test(true);
+        for &threads in &[1usize, 2, 3, 5, 8, 16] {
+            crate::set_forced_parallel_threads(threads);
+            let candidate = run_ce(n, d, vocab, &hidden, &table, &targets);
+            assert_eq!(
+                candidate.0, baseline.0,
+                "arena loss differs at forced threads={threads}"
+            );
+            assert_eq!(
+                candidate.1, baseline.1,
+                "arena ghidden differs at threads={threads}"
+            );
+            assert_eq!(
+                candidate.2, baseline.2,
+                "arena gtable differs at threads={threads}"
+            );
+        }
+        crate::set_forced_parallel_threads(0);
+        set_probs_arena_for_test(false);
+    }
+
+    /// A pool buffer carrying garbage must still produce bit-identical
+    /// results: prime the pool with a non-zero buffer at the fixture's exact
+    /// length, then run the CE path with the flag on so the take hands out
+    /// the poisoned buffer.
+    #[test]
+    fn probs_arena_recycled_garbage_buffer_bit_identical() {
+        let _t = lock_all();
+        let _h = lock_hooks();
+        let (n, d, vocab) = (192usize, 64usize, 4096usize);
+        let (hidden, table, targets) = fixture(n, d, vocab);
+        set_probs_arena_for_test(false);
+        let baseline = run_ce(n, d, vocab, &hidden, &table, &targets);
+
+        drain_pool();
+        let garbage: Vec<f32> = (0..n * vocab)
+            .map(|i| (i as f32 * 0.611_3) % 7.0 - 3.5)
+            .collect();
+        probs_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(garbage);
+
+        set_probs_arena_for_test(true);
+        let candidate = run_ce(n, d, vocab, &hidden, &table, &targets);
+        assert_eq!(
+            candidate.0, baseline.0,
+            "garbage pool buffer changed the loss"
+        );
+        assert_eq!(
+            candidate.1, baseline.1,
+            "garbage pool buffer changed ghidden"
+        );
+        assert_eq!(
+            candidate.2, baseline.2,
+            "garbage pool buffer changed gtable"
+        );
+
+        set_probs_arena_for_test(false);
+        drain_pool();
+    }
+}
+
+#[cfg(all(test, feature = "faer-gemm"))]
+mod gtable_rm_tests {
+    use super::*;
+    use crate::gemm::set_faer_gemm_backend_for_test;
+    use crate::gemm::set_gtable_row_major_for_test;
+
+    fn lock_all() -> (
+        std::sync::MutexGuard<'static, ()>,
+        std::sync::MutexGuard<'static, ()>,
+    ) {
+        let threads = super::thread_determinism_tests::THREAD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let hooks = crate::TEST_HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (threads, hooks)
+    }
+
+    /// Preregistered determinism contract for the row-major-dst gtable
+    /// variant (the study's v2 oracle): bit-identical to the production
+    /// col-major-dst view for every forced parallel width, including the
+    /// naive transpose back into the row-major `gtable`.
+    #[test]
+    fn gtable_rm_flag_bit_identical_across_thread_counts() {
+        let (_t, _b) = lock_all();
+        set_faer_gemm_backend_for_test(true);
+        CE_NN_FORM.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (n, d, vocab) = (192usize, 64usize, 4096usize);
+        let (hidden, table, targets) = super::ce_nnform_tests::fixture(n, d, vocab);
+        set_gtable_row_major_for_test(false);
+        let baseline = super::ce_nnform_tests::run_ce(n, d, vocab, &hidden, &table, &targets);
+        set_gtable_row_major_for_test(true);
+        for &threads in &[1usize, 2, 3, 5, 8, 16] {
+            crate::set_forced_parallel_threads(threads);
+            let candidate = super::ce_nnform_tests::run_ce(n, d, vocab, &hidden, &table, &targets);
+            assert_eq!(
+                candidate.0, baseline.0,
+                "row-major gtable loss differs at forced threads={threads}"
+            );
+            assert_eq!(
+                candidate.1, baseline.1,
+                "row-major gtable ghidden differs at threads={threads}"
+            );
+            assert_eq!(
+                candidate.2, baseline.2,
+                "row-major gtable gtable differs at threads={threads}"
+            );
+        }
+        crate::set_forced_parallel_threads(0);
+        set_gtable_row_major_for_test(false);
+        CE_NN_FORM.store(false, std::sync::atomic::Ordering::Relaxed);
+        set_faer_gemm_backend_for_test(false);
     }
 }

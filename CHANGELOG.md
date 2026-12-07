@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- P1 CE-chain bundle measured and closed as FAIL (D-0008, 2026-12-07):
+  two opt-in mechanisms implemented exactly as preregistered -
+  `BYVA_TRAIN_CE_PROBS_ARENA=1` (bounded global pool for the ~128 MB
+  per-step blocked-CE probs buffer, Drop-recycle, cap 2 x >= 16 M cells)
+  and `BYVA_TRAIN_GTABLE_ROW_MAJOR=1` (faer nn-form gtable GEMM into a
+  row-major [k, n] scratch + transpose, the study's bit-identical v2
+  variant). Interleaved A/B (5 pairs x 40 steps TINY seed 1, shared
+  binary, all flags pinned on both arms, two windows): parity
+  BIT-IDENTICAL (0.000e+00 / 0.000e+00, 11,571,712 params, both
+  windows) but p50 ratios 0.953 / 0.972 (-4.7% / -2.8%) - below the
+  preregistered 10% gate and the 5% PARTIAL band in both windows.
+  Flags stay opt-in (default OFF), nothing reverted; new harness
+  `training/bench_ce_bundle_ab.py` and result JSONs under
+  `training/research/p1_ce_bundle/`.
 - TB7 REA re-attribution of the default state (identification only,
   2026-12-07): CE chain ~206-237 ms (~40% of ~528.5 ms step), per-layer
   x4 GEMMs ~107 ms, residual graph-glue bucket ~175-204 ms (~35%),
