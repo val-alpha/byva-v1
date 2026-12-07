@@ -1036,3 +1036,60 @@ Observations (no action taken):
   reshape elimination, add/mul clone fusion, fused slice+head-reshape,
   drop-graph pooling, arena-owned node storage - all below the gate at
   this host's variance, individually and bundled.
+
+## P4 head-to-head PyTorch re-run + non-TINY evidence - preregistration (2026-12-07, recorded BEFORE the runs)
+
+Scope: external-validity measurement only. NO trainer or runtime code
+changes; this PR adds one bench harness and docs. Motivation: the
+recorded K6 disposition compares Rust TINY vs PyTorch TINY (0.56x,
+~528.5 vs ~282-298 ms/step) on one shape and one session family, which
+is too narrow for external claims. P4 measures (a) a fresh PyTorch
+baseline against the CURRENT default state (D-0031/D-0032 defaults,
+P1/P2 flags off) and (b) a second shape, SMALL (D-0013), so the ratio
+is not a TINY artifact.
+
+Protocol (fixed before any run):
+
+- Shapes: TINY (d=256, 4 layers, 8 heads, ffn 1024) and SMALL (d=512,
+  8 layers, 8 heads, ffn 2048), both at seq-len 128 and token-budget
+  1024 (identical workload per step; only model size changes).
+- Corpus: the same deterministic synthetic bilingual corpus for both
+  shapes (600 docs, real `build_shards.py` pipeline, docs-per-shard
+  100), built once per workdir and reused.
+- Rust arm: `byva-cli train` (single release binary built with the
+  `faer-gemm` feature), AdamW, seed 1, lr 1e-3, weight-decay 0.01,
+  `--save-init` for the shared init checkpoint. Flags pinned
+  explicitly: `GEMM_BACKEND=faer GRAPH_ARENA=1 LN_AVX2=1 CE_NN_FORM=1`
+  (the D-0031/D-0032 default state) and the experiment flags explicit
+  off: `RESHAPE_SINGLE_COPY=0 CE_PROBS_ARENA=0 GTABLE_ROW_MAJOR=0
+  SOFTMAX_ILP4=0 FUSED_CE=0 BF16_PROBS=0`. SIMD/FMA/AVX512/THREADS stay
+  unset (runtime auto-detect; identical for the single Rust arm and
+  recorded).
+- PyTorch arm: `training/train.py` math (`DecoderOnlyTransformer` +
+  AdamW), loaded from the SAME init checkpoint the Rust run used, fed
+  the SAME deterministic cycling batches (parity_rust_ne2410.py
+  batching), per-step wall time = forward + backward + optimizer.step
+  (batch prep excluded, first 2 steps dropped as warmup), torch
+  defaults (threads not pinned; version recorded).
+- Windows: 2 independent windows per shape; each window = 5 interleaved
+  pairs, pair = (PyTorch 40 steps, Rust 40 steps), pairs alternate
+  P,R,P,R... to spread machine-noise drift.
+- Metric: per-pair ratio = p50(Rust step times)/p50(PyTorch step
+  times); window statistic = median of the 5 pair ratios; the aggregate
+  window p50s are reported alongside. Parity per pair: max abs per-step
+  loss diff <= 5e-3 AND final weight max abs diff <= 1e-3 (same init,
+  same batches, same AdamW, fp32 both sides; the same gates as
+  parity_rust_ne2410.py).
+- Disposition (fixed before the runs): the K6 bar is >= 2x PyTorch
+  throughput. PASS only if the window median ratio <= 0.50 in BOTH
+  windows for BOTH shapes. Otherwise FAIL, recorded honestly with the
+  per-shape numbers; this measurement then supersedes the 0.56x
+  single-shape figure as the external-validity record and informs
+  whether further compute-front work (P3) is justified. Parity FAIL
+  stops the measurement (no ratios reported) until explained.
+- Honesty: torch version, CPU model, core count, and both arm
+  configurations are recorded in the result JSON; nothing else runs on
+  the box during the windows; results are committed as-is, including
+  non-winning windows.
+
+Usage: `python3 training/bench_p4_headtohead_ab.py --shape tiny --window 1`
