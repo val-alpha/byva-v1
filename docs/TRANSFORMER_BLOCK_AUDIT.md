@@ -624,3 +624,132 @@ under `training/research/tb6_ce_nnform/` carry the full per-pair protocol.
   kernel work; headroom 98-108 vs 99 ms measured); packed-panel wgrad
   REJECTED (2-4x worse in the REA micro-bench); CE-NNFORM adopted as the
   default CE path.
+
+## TB7 chain re-attribution and preregistration (2026-12-07)
+
+REA re-attribution of the post-D-0031/D-0032 default state (base
+`byva/implementation` @ `6e36db7`, work branch `vibe/tb7-rea-012319`),
+executed with the `rea-analysis-optimization` workflow (pinned question,
+independent oracle, per-phase measurement, smallest structural
+correction). Identification/micro-bench ONLY - no production kernel work,
+no parity risk. This section is the preregistration record for the NEXT
+session's kernel decisions; it was written BEFORE any kernel work.
+
+### Method and instrument honesty (D-0008)
+
+Instrument: temporary `#[cfg(test)] mod rea_bench2` with an `#[ignore]`
+test in `crates/autodiff/src/graph.rs` (REMOVED before committing this
+doc, per the repo's instrument convention). Each item = median over 15
+(light) / 7 (heavy) reps, two windows per run, two full runs on the same
+host (2x verification). Defaults measured: faer GEMM + graph-arena +
+LN AVX2 + CE nn-form all ON (the D-0031/D-0032 production state),
+`--release --features faer-gemm`, `parallel_threads()=4`.
+
+Three earlier instrument drafts were DISCARDED and are recorded here
+honestly: (1) memcpy floor measured its own 2x128 MB allocations
+(709-733 ms nonsense); (2) the standalone softmax sweep cloned the
+128 MB probs buffer inside the timed region (+~60 ms inflation); (3) the
+subtotal aggregation double-counted CE (full path AND components).
+The final instrument self-checks: memcpy floor 11.1-16.9 GB/s (plausible
+for this host), and the corrected component subtotal closes against the
+full step with a residual that is stable across runs (below).
+
+### Attribution table (medians across 2 runs x 2 windows)
+
+TINY protocol shapes (n=1024, d=256, vocab=32768, 4 layers); full-step
+reference p50 ~528.5 ms/step from the D-0031/D-0032 windows (same host
+class; +-15-30% variance caveat applies to every absolute number below).
+
+| Bucket | Component (medians) | ms/step |
+|---|---|---|
+| CE forward (production, incl. 128 MB probs alloc) | 108.8-123.7 | ~115 |
+| CE backward (production) | 94.8-113.5 | ~105 |
+| - CE logits GEMM (nn-form) | 35.8-39.9 | ~38 |
+| - CE softmax sweep (parallel, production task) | 43.7-46.2 | ~45 |
+| - CE ghidden GEMM (nn) | 28.9-36.1 | ~31 |
+| - CE gtable GEMM (nn-form) | 59.9-104.5 (bimodal) | ~70 |
+| - CE elementwise scale/shift/scatter | 2.96-3.63 | ~3.2 |
+| Per-layer x4: fwd GEMMs (qkv, oproj, ffn up/down, attn) | 24.3-39.3 | ~27 |
+| Per-layer x4: bwd GEMMs (dgrad+wgrad) | 72.1-88.6 | ~80 |
+| Per-layer x4: LayerNorm fwd+bwd (AVX2, net of build) | 6.8-13.7 | ~10 |
+| Per-layer x4: causal_softmax fwd+bwd [8,128,128] | 1.2-3.8 | ~2.5 |
+| Per-layer x4: gelu fwd+bwd [1024,1024] (net, noisy) | 0-30.1 | <=7 |
+| Embed fwd+bwd (1024 ids) + AdamW @ 11,571,712 params | 7.5-13.4 | ~9 |
+| **Subtotal (components)** | 324.5-353.5 | **~344 (~65%)** |
+| **Residual (graph glue, arena ops, elementwise, grad bookkeeping)** | 175.0-204.0 | **~185 (~35%)** |
+| memcpy 128 MB floor (oracle) | 14.8-22.5 ms | 11.1-16.9 GB/s |
+
+Cross-checks that hold across all four windows: CE components
+(~181.9-217.6) vs CE full fwd+bwd (~206.5-237.1) agree within allocation
+and cache-interleaving effects; the subtotal-to-full-step residual is
+175-204 ms in every window. The residual is a REAL bucket, not noise:
+it lives in graph bookkeeping (node ops, arena traffic, slice/reshape
+copies, residual adds, grad zero/accumulation) and is the second-largest
+target after the CE chain. The gtable nn-form measurement is bimodal
+(~60 vs ~104 ms across windows) - recorded honestly; even its favorable
+mode leaves it the worst CE GEMM at ~2.3 GB/s effective traffic.
+
+### Go/no-go: fusion softmax->wgrad (REA-2 item #3) = NO-GO (data)
+
+Precedent honored: Path F1 (fused tied-CE backward, column-partitioned
+cache-resident kernels) already measured NON-WIN (765.5 vs 798.0 ms,
+parity marginal FAIL 1.054e-03, `docs/PATH_F_FUSED_CE_PROPOSAL.md`,
+flag `BYVA_TRAIN_FUSED_CE` default OFF). This re-attribution explains
+F1's result with data instead of re-running it:
+
+- probs-touched traffic per step: logits write 128 MB + softmax r/w
+  256 MB + ghidden read 128 MB + gtable read 128 MB = 640 MB.
+- Fusing softmax with the gtable wgrad eliminates at most ONE 128 MB
+  probs read: 128 MB / 11.1-16.9 GB/s = 7.6-11.5 ms ideal = **1.4-2.2%
+  of the 528.5 ms step - an order of magnitude below the 10% WIN gate
+  (52.8 ms)**.
+- The softmax sweep already runs at 8.5 GB/s effective (384 MB in ~45 ms)
+  against an 11.1-16.9 GB/s memcpy oracle: it is 50-77% of pure-streaming
+  efficiency. There is no large hidden bandwidth win to fuse into.
+
+Disposition: fusion softmax->wgrad CLOSED at identification, NO-GO,
+consistent with the F1 precedent. Do not spend kernel work on it.
+
+### Go/no-go: TB7 cache-blocked softmax standalone = NO-GO (data)
+
+The design target (pytorch PR #64726-style row-blocked softmax) cannot
+create traffic savings by itself: the sweep's own traffic is 384 MB and
+its ideal streaming floor at the measured oracle is ~23-35 ms, i.e. the
+ceiling for ANY blocking-only improvement is ~10-22 ms = **1.9-4.2% of
+the step, below the 10% gate** even before parity risk. The sweep is
+already within 1.3-2.0x of pure-streaming bandwidth, and the remaining
+gap is exp-throughput, not cache placement. Disposition: TB7 standalone
+CLOSED at identification. The softmax stage stays as-is unless it is
+bundled into a CE-chain re-architecture (below).
+
+### Preregistration for the next session (recorded BEFORE kernel work)
+
+Ranked by measured potential (same gate as always: >=10% p50 full-step +
+parity PASS (loss 5e-3 / weight 1e-3 @ 11,571,712 params), interleaved
+5x40 TINY protocol, seed 1, shared release binary, 2 windows, BOTH arms
+env-pinned per D-0031 consequence):
+
+1. **P1 - CE-chain bundle** (highest measured leverage; CE chain is
+   ~206-237 ms full-path, ~40% of the step):
+   a. Persistent/reused probs buffer - the CE forward allocates a fresh
+      128 MB probs matrix every step (`vec![0.0f32; n*vocab]` inside
+      `ce_forward_blocked`); route it through the existing graph-arena
+      mechanism (flag `BYVA_TRAIN_CE_PROBS_ARENA`, opt-in, escape hatch
+      `=0`). Target: eliminate the alloc/zero + page-fault component
+      visible as the fwd-full minus (logits+softmax) gap.
+   b. gtable kernel investigation - the nn-form gtable GEMM runs at
+      ~2.3 GB/s effective (worst CE GEMM, ~60-104 ms bimodal); layout /
+      packing study against `ce_gtable_nn_form` (faer tier only, no new
+      dependency, D-0022 intact). Must beat ~70 ms by enough to matter
+      inside the bundle gate.
+   c. Softmax: intentionally untouched (measured near streaming floor;
+      see TB7 NO-GO above).
+2. **P2 - residual/graph-glue bundle** (~175-204 ms, ~35%): REA pass on
+   the trainer loop allocation/bookkeeping profile first, then the TB4
+   sub-items (copy params->leaf, graph drop pooling) and grad
+   zero/accumulation pooling under a single combined gate.
+3. Unchanged backlog: P3 (CE fusion/CCE) and P4 (head-to-head PyTorch on
+   the new default state + non-TINY evidence) remain as recorded.
+
+Non-win dispositions in this section are recorded per D-0008; a measured
+decision to leave an implementation alone is a valid REA outcome.

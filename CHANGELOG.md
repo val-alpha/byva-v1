@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- TB7 REA re-attribution of the default state (identification only,
+  2026-12-07): CE chain ~206-237 ms (~40% of ~528.5 ms step), per-layer
+  x4 GEMMs ~107 ms, residual graph-glue bucket ~175-204 ms (~35%),
+  memcpy oracle 11.1-16.9 GB/s. Measured NO-GO dispositions (D-0008):
+  fusion softmax->wgrad (<= 1.4-2.2% of step; explains the Path F1
+  NON-WIN precedent) and TB7 cache-blocked softmax standalone (ceiling
+  1.9-4.2%). Preregistration for the next session recorded in
+  `docs/TRANSFORMER_BLOCK_AUDIT.md`: P1 CE-chain bundle (probs arena
+  reuse + gtable kernel study), P2 residual/graph-glue bundle.
 - Production defaults flip + CE nn-form adoption (transformer-block audit
   chain, 2026-12-07): the three previously opt-in paths become defaults
   with `=0` escape hatches - `BYVA_TRAIN_GEMM_BACKEND` (faer GEMM, D-0031),
