@@ -753,3 +753,113 @@ env-pinned per D-0031 consequence):
 
 Non-win dispositions in this section are recorded per D-0008; a measured
 decision to leave an implementation alone is a valid REA outcome.
+
+## P1 CE-chain bundle execution - preregistration (2026-12-07, recorded BEFORE implementation and A/B)
+
+Continues the TB7 re-attribution preregistration. Identification evidence
+gathered first (allowed), implementation and the A/B follow this record.
+
+### Identification evidence
+
+1. **Probs allocation** - the blocked CE forward allocates a fresh
+   `vec![0.0f32; n*vocab]` (128 MB at the TINY shape) in BOTH tiers of
+   `ce_forward_blocked` every step; the buffer lives in the op node
+   (`CachedProbs::F32(Arc<Vec<f32>>)`) and is freed when the step's graph
+   drops. The rea2b attribution showed CE-forward-full minus
+   (logits GEMM + softmax sweep) leaves a ~25-35 ms allocation/zeroing
+   component.
+2. **gtable orientation study** (temporary `#[ignore]` instrument in
+   gemm.rs, 2 full runs, all variants bit-identical to the production
+   nn-form at the production shape `m=1024, n=32768, k=256`):
+
+   | Variant | Run 1 | Run 2 |
+   |---|---|---|
+   | v0 current nn-form (col-major dst view) | 53.46 ms | 90.01 ms |
+   | v1 legacy wgrad form | 62.54 ms | 113.09 ms |
+   | v2 row-major-dst nn + transpose | **50.02 ms** | **61.54 ms** |
+   | v3 n-blocked (4096 cols) nn-form | (panic in draft, fixed) | 64.61 ms |
+
+   v0's 53->90 ms spread across runs explains the bimodality recorded in
+   the TB7 attribution table. v2 is the only variant consistently faster
+   than v0 in both runs and it is bit-identical to v0 (faer's
+   output-partitioned contraction order does not change with the dst
+   orientation at this shape). Headroom estimate: ~10-40 ms (2-8% of the
+   step) - below the 10% gate alone, viable only inside this bundle.
+
+### Proposed changes (both opt-in, default OFF, env-enabled)
+
+1. `BYVA_TRAIN_CE_PROBS_ARENA=1` - the blocked CE forward takes its
+   probs buffer from a bounded global pool (exact-length take, cap 2
+   buffers of >= 16 M cells, Drop-recycle when the graph's probability
+   cache is released) instead of allocating 128 MB per step. The pool is
+   only populated when the flag is on; with the flag off the behavior is
+   byte-for-byte the current allocation path.
+2. `BYVA_TRAIN_GTABLE_ROW_MAJOR=1` - `ce_gtable_nn_form` (faer tier)
+   computes the nn product into a plain row-major `[k, n]` scratch and
+   transposes into the production row-major `gtable` (the v2 variant,
+   bit-identical oracle). Legacy `batched_wgrad` path unchanged.
+
+### A/B plan
+
+`training/bench_ce_bundle_ab.py` (adapted from `bench_ce_nnform_ab.py`):
+interleaved 5 pairs x 40 steps, TINY protocol, seed 1, shared release
+binary, 2 independent windows. Control arm pins
+`BYVA_TRAIN_CE_PROBS_ARENA=0 BYVA_TRAIN_GTABLE_ROW_MAJOR=0`; treatment
+arm pins both `=1`; BOTH arms pin
+`BYVA_TRAIN_GEMM_BACKEND=faer BYVA_TRAIN_GRAPH_ARENA=1
+BYVA_TRAIN_LN_AVX2=1 BYVA_TRAIN_CE_NN_FORM=1` (D-0031 consequence:
+every differing and every default flag pinned explicitly on both arms).
+Gate: >= 10% p50 full-step improvement + parity PASS (loss 5e-3 /
+weight 1e-3 @ 11,571,712 params; both mechanisms are expected to be
+bit-identical, so parity should read 0.000e+00).
+
+### Disposition rules (fixed before the measurement)
+
+- WIN (>= 10% p50, both windows, parity PASS): adopt both flags as
+  opt-ins and preregister/default-flip via a new D-00xx entry.
+- PARTIAL (5-10%): record honestly, keep both flags default OFF, close
+  the bundle at identification.
+- FAIL (< 5% or parity FAIL): record honestly per D-0008, revert nothing
+  (flags default OFF), close.
+
+### P1 CE-chain bundle - result and disposition (2026-12-07, FAIL recorded per D-0008)
+
+Both mechanisms were implemented exactly as preregistered above (opt-in,
+default OFF, env-enabled: `BYVA_TRAIN_CE_PROBS_ARENA`,
+`BYVA_TRAIN_GTABLE_ROW_MAJOR`), covered by new unit tests (pool
+take/recycle/cap, garbage-buffer bit-identity, flag on/off bit-identity
+across forced thread widths {1,2,3,5,8,16}), and measured with the
+preregistered interleaved A/B (`training/bench_ce_bundle_ab.py`: 5 pairs
+x 40 steps, TINY, seed 1, shared release binary, every differing AND
+default flag pinned on both arms, two independent windows; committed
+result JSONs under `training/research/p1_ce_bundle/`):
+
+| Window | control p50 | treatment p50 | ratio | parity (loss / weight) |
+|---|---|---|---|---|
+| 1 | 544.1 ms/step | 518.7 ms/step | 0.953 (-4.7%) | 0.000e+00 / 0.000e+00 |
+| 2 | 530.8 ms/step | 516.2 ms/step | 0.972 (-2.8%) | 0.000e+00 / 0.000e+00 |
+
+Parity is BIT-IDENTICAL in both windows across all 5 pairs and all
+11,571,712 parameters - both mechanisms are correctness-neutral exactly
+as the oracles predicted. The performance effect is real but small and
+below the preregistered gate in BOTH windows (4.7% / 2.8%, threshold
+10%, PARTIAL band 5-10% also missed).
+
+**Disposition: FAIL** (per the fixed rules above) - recorded honestly
+per D-0008. Both flags remain opt-in (default OFF); no default flip and
+no D-00xx adoption entry. Nothing is reverted: the implementations are
+correct (bit-identical) and stay reachable for future re-evaluation -
+e.g. if the P2 residual/graph-glue bundle changes the allocation
+profile, or the allocation cost of the 128 MB per-step buffer changes
+under a different host.
+
+Observations for future candidates (no action taken):
+
+- The probs-arena effect is bounded by the allocator's own reuse: the
+  system allocator already caches the freed 128 MB block, so the pool
+  removes allocator bookkeeping, not the page-touch cost.
+- The gtable row-major variant was consistently faster than v0 in the
+  micro-study (50-62 ms vs 53-90 ms bimodal), but the v0 bimodality
+  largely vanished inside the full-step A/B (the step's other ~490 ms
+  dilutes it), leaving ~2-5 ms - consistent with the study's own
+  2-8% headroom estimate.

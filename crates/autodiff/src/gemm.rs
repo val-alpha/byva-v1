@@ -383,6 +383,30 @@ mod faer_backend {
         FAER_GEMM.store(on, Ordering::Relaxed);
     }
 
+    /// Gtable row-major-dst variant gate (P1 CE-chain bundle, preregistered
+    /// in `docs/TRANSFORMER_BLOCK_AUDIT.md`): `BYVA_TRAIN_GTABLE_ROW_MAJOR=1`
+    /// computes the nn-form gtable product into a plain row-major `[k, n]`
+    /// scratch and transposes into the production row-major `gtable` (the
+    /// study's v2 variant, bit-identical to the production col-major-dst
+    /// view). Default OFF; plain atomic + OnceLock (same pattern as
+    /// `FAER_GEMM`) so tests can toggle without process-env races.
+    static GTABLE_RM: AtomicBool = AtomicBool::new(false);
+    static GTABLE_RM_INIT: OnceLock<()> = OnceLock::new();
+
+    pub(super) fn gtable_row_major_enabled() -> bool {
+        GTABLE_RM_INIT.get_or_init(|| {
+            if std::env::var("BYVA_TRAIN_GTABLE_ROW_MAJOR").ok().as_deref() == Some("1") {
+                GTABLE_RM.store(true, Ordering::Relaxed);
+            }
+        });
+        GTABLE_RM.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_gtable_row_major_for_test(on: bool) {
+        GTABLE_RM.store(on, Ordering::Relaxed);
+    }
+
     /// Parallel map over the fixed block grid: block `b` of batch `o` covers
     /// batch-local output rows `[b*FAER_ROW_BLOCK, min((b+1)*FAER_ROW_BLOCK,
     /// m_per_batch))`. Task `t` visits the contiguous block range
@@ -631,6 +655,26 @@ mod faer_backend {
         debug_assert_eq!(gtable.len(), n * k);
         debug_assert_eq!(probs.len(), m * n);
         debug_assert_eq!(h_scaled.len(), m * k);
+        if gtable_row_major_enabled() {
+            let mut gtable_t = vec![0.0f32; k * n];
+            let dst = MatMut::from_row_major_slice_mut(&mut gtable_t, k, n);
+            let lhs = MatRef::from_column_major_slice_with_stride(h_scaled, k, m, k);
+            let rhs = MatRef::from_row_major_slice(probs, m, n);
+            matmul(
+                dst,
+                Accum::Replace,
+                lhs,
+                rhs,
+                1.0_f32,
+                Par::rayon(parallel_threads()),
+            );
+            for j in 0..n {
+                for l in 0..k {
+                    gtable[j * k + l] = gtable_t[l * n + j];
+                }
+            }
+            return true;
+        }
         let dst = MatMut::from_column_major_slice_mut(gtable, k, n);
         let lhs = MatRef::from_column_major_slice_with_stride(h_scaled, k, m, k);
         let rhs = MatRef::from_row_major_slice(probs, m, n);
@@ -655,6 +699,16 @@ mod faer_backend {
 #[cfg(all(test, feature = "faer-gemm"))]
 pub fn set_faer_gemm_backend_for_test(on: bool) {
     faer_backend::set_faer_gemm_for_test(on);
+}
+
+/// Diagnostic/test hook (feature `faer-gemm`): crate-wide toggle for the
+/// gtable row-major-dst variant so the graph-level A/B tests can flip it
+/// without process-env races (same pattern as
+/// [`set_faer_gemm_backend_for_test`]).
+#[doc(hidden)]
+#[cfg(all(test, feature = "faer-gemm"))]
+pub fn set_gtable_row_major_for_test(on: bool) {
+    faer_backend::set_gtable_row_major_for_test(on);
 }
 
 #[cfg(target_arch = "x86_64")]
