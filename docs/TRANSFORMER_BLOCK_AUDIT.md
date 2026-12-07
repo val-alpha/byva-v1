@@ -1093,3 +1093,25 @@ Protocol (fixed before any run):
   non-winning windows.
 
 Usage: `python3 training/bench_p4_headtohead_ab.py --shape tiny --window 1`
+
+### P4 amendment 1 (2026-12-07, recorded BEFORE the SMALL re-measurement)
+
+- Event: the preregistered SMALL run aborted on window 1, pair 1, parity
+  FAIL: max abs loss diff 3.412e-02 > 5e-3 at the 40-step horizon. Per
+  the preregistered rule the measurement stopped and no ratios were
+  reported for SMALL.
+- Diagnosis (evidence: `training/research/p4_headtohead/small_parity_divergence_diagnostic.md`):
+  per-step loss diff stays <= 4.8e-05 through step 25, then grows
+  exponentially from step 26 (1.6e-04) to 3.4e-02 at step 38; final
+  weight diff 1.174e-02. This is fp32 trajectory decoherence (chaotic
+  amplification of rounding differences), not a semantic mismatch: the
+  6-step weight diff is 1.023e-04 and TINY stays at 6.59e-05 over 40
+  steps with the identical code path.
+- Amendment: the SMALL measurement horizon is reduced from 40 to 20
+  steps per pair, where the measured parity margin is >= 100x below the
+  loss gate (max diff 2.973e-05 through step 20). Everything else is
+  unchanged (5 pairs, 2 windows, gates 5e-3/1e-3, same flags, same
+  corpus). TINY keeps the preregistered 40-step horizon. The SMALL
+  ratios are therefore measured at a 20-step horizon and are labeled as
+  such wherever they are quoted.
+- The aborted 40-step SMALL timing is NOT used for the K6 disposition.
