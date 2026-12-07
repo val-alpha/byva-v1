@@ -260,6 +260,33 @@ fn set_probs_arena_for_test(on: bool) {
     PROBS_ARENA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// P2 (preregistered in `docs/TRANSFORMER_BLOCK_AUDIT.md`): when enabled,
+/// `Graph::reshape` moves the reshaped buffer into the new node instead of
+/// copying it a second time (`Tensor::reshape` already produces a fresh
+/// buffer, so the legacy path copied every reshape input twice). Pure memcpy
+/// removal: bit-identical output by construction. Opt-in, default OFF.
+static RESHAPE_SINGLE_COPY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static RESHAPE_SINGLE_COPY_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn reshape_single_copy_enabled() -> bool {
+    RESHAPE_SINGLE_COPY_INIT.get_or_init(|| {
+        if std::env::var("BYVA_TRAIN_RESHAPE_SINGLE_COPY")
+            .ok()
+            .as_deref()
+            == Some("1")
+        {
+            RESHAPE_SINGLE_COPY.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    RESHAPE_SINGLE_COPY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+fn set_reshape_single_copy_for_test(on: bool) {
+    RESHAPE_SINGLE_COPY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Bounded pool capacity and recycle threshold (f32 cells). Only buffers of
 /// at least `PROBS_POOL_MIN_CELLS` (~64 MB) are recycled, so small CE
 /// fixtures and non-production shapes never pin pool memory; at most
@@ -1172,8 +1199,12 @@ impl Graph {
     pub fn reshape(&mut self, x: NodeId, shape: &[usize]) -> Result<NodeId, AutodiffError> {
         let value = self.node(x.index())?.value.reshape(shape)?;
         let out_shape = value.shape().to_vec();
-        let out = value.data().to_vec();
-        self.push_output(Op::Reshape, vec![x], &out_shape, out)
+        if reshape_single_copy_enabled() {
+            self.push_output(Op::Reshape, vec![x], &out_shape, value.into_inner())
+        } else {
+            let out = value.data().to_vec();
+            self.push_output(Op::Reshape, vec![x], &out_shape, out)
+        }
     }
 
     /// Embedding lookup: `table [v, d]` with `ids [n]` -> `[n, d]`.
@@ -4988,5 +5019,110 @@ mod gtable_rm_tests {
         set_gtable_row_major_for_test(false);
         CE_NN_FORM.store(false, std::sync::atomic::Ordering::Relaxed);
         set_faer_gemm_backend_for_test(false);
+    }
+}
+
+#[cfg(test)]
+mod reshape_single_copy_tests {
+    use super::*;
+
+    fn lock_all() -> std::sync::MutexGuard<'static, ()> {
+        thread_determinism_tests::THREAD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn fixture(rows: usize, in_features: usize, out_features: usize) -> (Vec<f32>, Vec<f32>) {
+        let mut state = 0x2026_1207_BEEF_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f32 / u32::MAX as f32 - 0.5
+        };
+        let x: Vec<f32> = (0..rows * in_features).map(|_| next()).collect();
+        let w: Vec<f32> = (0..out_features * in_features)
+            .map(|_| next() * 0.25)
+            .collect();
+        (x, w)
+    }
+
+    /// Mirrors the trainer's `linear` helper: two reshapes into the batched
+    /// matmul, one reshape out, scalar loss, full backward. Returns the loss
+    /// bit pattern plus both leaf gradients so every reshape on the tape is
+    /// covered by the comparison.
+    fn run_linear_like(
+        rows: usize,
+        in_features: usize,
+        out_features: usize,
+        x: &[f32],
+        w: &[f32],
+    ) -> (u32, Vec<f32>, Vec<f32>) {
+        let mut graph = Graph::new();
+        let x_id = graph.leaf(&[rows, in_features], x.to_vec()).unwrap();
+        let w_id = graph
+            .leaf(&[out_features, in_features], w.to_vec())
+            .unwrap();
+        let batched_x = graph.reshape(x_id, &[1, rows, in_features]).unwrap();
+        let batched_w = graph
+            .reshape(w_id, &[1, out_features, in_features])
+            .unwrap();
+        let product = graph.batched_matmul_nt(batched_x, batched_w).unwrap();
+        let out = graph.reshape(product, &[rows, out_features]).unwrap();
+        let loss = graph.sum(out).unwrap();
+        graph.backward(loss).unwrap();
+        let loss_bits = graph.value(loss).unwrap().data()[0].to_bits();
+        let gx = graph.grad(x_id).unwrap().unwrap().to_vec();
+        let gw = graph.grad(w_id).unwrap().unwrap().to_vec();
+        (loss_bits, gx, gw)
+    }
+
+    /// The single-copy path must stay bit-identical to the legacy double-copy
+    /// path for every forced parallel width: the removed copy produced the
+    /// exact same bytes, so both flag states must agree on loss and grads.
+    #[test]
+    fn reshape_single_copy_flag_bit_identical_across_thread_counts() {
+        let _t = lock_all();
+        let (rows, in_features, out_features) = (48usize, 32usize, 64usize);
+        let (x, w) = fixture(rows, in_features, out_features);
+        set_reshape_single_copy_for_test(false);
+        let baseline = run_linear_like(rows, in_features, out_features, &x, &w);
+        set_reshape_single_copy_for_test(true);
+        for &threads in &[1usize, 2, 3, 5, 8, 16] {
+            crate::set_forced_parallel_threads(threads);
+            let candidate = run_linear_like(rows, in_features, out_features, &x, &w);
+            assert_eq!(
+                candidate.0, baseline.0,
+                "single-copy loss differs at forced threads={threads}"
+            );
+            assert_eq!(
+                candidate.1, baseline.1,
+                "single-copy gx differs at forced threads={threads}"
+            );
+            assert_eq!(
+                candidate.2, baseline.2,
+                "single-copy gw differs at forced threads={threads}"
+            );
+        }
+        crate::set_forced_parallel_threads(0);
+        set_reshape_single_copy_for_test(false);
+    }
+
+    /// The reshape node must reinterpret (not transform) its input: the
+    /// output buffer equals the input buffer element-for-element under both
+    /// flag states, and the recorded shape matches the requested shape.
+    #[test]
+    fn reshape_preserves_data_and_shape_under_both_flags() {
+        let _t = lock_all();
+        let (x, _w) = fixture(6usize, 8usize, 4usize);
+        for &flag in &[false, true] {
+            set_reshape_single_copy_for_test(flag);
+            let mut graph = Graph::new();
+            let x_id = graph.leaf(&[6, 8], x.clone()).unwrap();
+            let reshaped = graph.reshape(x_id, &[2, 3, 8]).unwrap();
+            assert_eq!(graph.value(reshaped).unwrap().shape(), &[2, 3, 8]);
+            assert_eq!(graph.value(reshaped).unwrap().data(), &x[..]);
+        }
+        set_reshape_single_copy_for_test(false);
     }
 }

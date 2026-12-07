@@ -863,3 +863,176 @@ Observations for future candidates (no action taken):
   largely vanished inside the full-step A/B (the step's other ~490 ms
   dilutes it), leaving ~2-5 ms - consistent with the study's own
   2-8% headroom estimate.
+
+## P2 residual/graph-glue bundle - identification and preregistration (2026-12-07, recorded BEFORE implementation and A/B)
+
+Continues the TB7 P2 preregistration line. REA level-1 (trainer-loop
+phases) and level-2 (per-op-kind, both forward and backward) instruments
+were built first (temporary, env-gated `BYVA_TRAIN_REA3=1|2`, REMOVED
+before commit); implementation and the A/B follow this record.
+
+### Identification evidence (level-1: trainer-loop phases)
+
+Two runs x 40 steps, TINY protocol, seed 1, all defaults ON (faer GEMM +
+graph-arena + LN AVX2 + CE nn-form), shared release binary:
+
+| Phase | Run 1 (wall 584.4) | Run 2 (wall 546.6 / 576.9) |
+|---|---|---|
+| batch | ~0.0 | ~0.0 |
+| leaves+arena (copy params->leaf) | 8.6 | 8.2 |
+| forward | 268.3 | 250.5 |
+| value | 0.0 | 0.0 |
+| backward | 269.1 | 254.9 |
+| gradout (copy grads out) | 8.1 | 7.2-7.6 |
+| drop-graph | 16.6 | 12.8-13.7 |
+| optim | 13.7 | 13.0-13.8 |
+
+Conclusion: trainer-loop glue is ~45-50 ms/step (~8-9%), NOT the
+~175-204 ms the TB7 residual bucket suggested. The residual lives INSIDE
+forward/backward, so a level-2 per-op-kind instrument was built.
+
+### Identification evidence (level-2: per-op-kind, 2 windows, ms/step)
+
+| Kind | fwd w1 (wall 546.6) | fwd w2 (wall 576.9) | bwd w1 | bwd w2 |
+|---|---|---|---|---|
+| CrossEntropyTied | 124.1 | 126.7 | 107.5 | 115.4 |
+| BatchedMatMulNT | 35.0 | 36.5 | 79.0 | 84.1 |
+| **Reshape (64 calls/st)** | **44.6** | **53.6** | 0.02 | 0.01 |
+| CausalSoftMax | 11.5 | 12.0 | 13.5 | 13.2 |
+| SliceCols (12/st) | 6.1 | 6.3 | 10.9 | 10.7 |
+| Embed | 6.7 | 6.0 | 10.2 | 11.4 |
+| Add (8/st) | 5.3 | 6.4 | 2.3 | 2.1 |
+| LayerNorm | 4.3 | 4.5 | 0.0 | 0.0 |
+| HeadsToRows (12/st) | 4.2 | 4.3 | 2.4 | 2.4 |
+| Gelu | 3.9 | 3.9 | 7.2 | 6.9 |
+| BatchedMatMulNN | 2.6 | 2.4 | 6.9 | 6.9 |
+| RowsToHeads (4/st) | 1.4 | 1.4 | 0.8 | 0.8 |
+| propagate-TOTAL (175 nodes/st) | - | - | 241.9 | 255.4 |
+
+Findings (each verified in both windows):
+
+1. **propagate bookkeeping ~= 0**: propagate-TOTAL (241.9/255.4) equals
+   the per-kind backward sum within noise. The TB4/TB7 hypothesis that
+   per-node bookkeeping (op clone, grad take, inputs clone, accumulator
+   merge) is a material cost is CLEARED - the cost is inside the op
+   kernels themselves.
+2. **Reshape is a double copy** (the single largest glue item):
+   `Graph::reshape_inner` calls `Tensor::reshape` (which CLONES the full
+   buffer) and then `value.data().to_vec()` (a SECOND full-buffer copy)
+   before `push_output`. 64 reshape calls/step (16 per layer: 3 per
+   linear x 4 linears + 3 attention head-reshapes + 1 context reshape)
+   cost 44.6-53.6 ms/step (~8-10% of the step) for what is a pure
+   row-major metadata reinterpretation.
+3. CE chain (231.7/242.1 fwd+bwd) and BatchedMatMulNT bwd (79.0/84.1)
+   are compute-bound and already carry the adopted TB6/D-0032
+   optimizations; the P1 arena/gtable mechanisms measured FAIL.
+4. SliceCols/Embed/HeadsToRows/RowsToHeads copies are each within
+   ~2x of their streaming floor (verified against the TB7 memcpy oracle
+   of 11.1-16.9 GB/s); no single one exceeds ~1% of the step of
+   headroom.
+
+### Headroom analysis (honest, against the 10% WIN gate)
+
+- Reshape single-copy fix (remove the redundant `to_vec`, keep
+  `Tensor::reshape`'s single clone): halves the measured cost ->
+  ~22-27 ms (~4-5% of the step).
+- Full reshape elimination via a dedicated 2D `matmul` op (removes the
+  48 linear-helper reshape nodes/step): ~35-42 ms (~7%). Rejected as the
+  primary mechanism: changes graph topology and optimizer leaf
+  accounting for a ceiling still below the 10% gate.
+- Add/mul clone fusion, fused slice+head-reshape, drop-graph pooling:
+  each 1-3 ms; deep arena-owned node storage (touches every op and the
+  optimizer): ceiling ~7.5% at high risk.
+
+Best-case bundle ceiling ~48-50 ms (~8.8-9.4%) - BELOW the 10% WIN gate
+in every decomposition. Consistent with the P1 lesson: sub-10% effects
+are not resolvable against this host's +/-15-30% run-to-run variance.
+
+### Preregistered scope
+
+1. IMPLEMENT (single mechanism, opt-in, default OFF):
+   `BYVA_TRAIN_RESHAPE_SINGLE_COPY=1` - `reshape_inner` moves the buffer
+   out of the `Tensor::reshape` result (`into_inner`) instead of copying
+   it a second time. Trivially bit-identical (same bytes, one memcpy
+   instead of two). Legacy double-copy path stays reachable with the
+   flag off (default).
+2. NO-GO (recorded, no implementation): 2D-matmul reshape elimination,
+   add/mul clone fusion, fused slice+head-reshape, drop-graph pooling,
+   arena-owned node storage - individually and bundled below the gate
+   at this host's variance.
+3. The A/B still RUNS (2 windows) to convert the analytic estimate into
+   a measured number, per the 2x verification standard.
+
+### A/B plan
+
+`training/bench_p2_glue_ab.py` (adapted from `bench_ce_bundle_ab.py`):
+interleaved 5 pairs x 40 steps, TINY protocol, seed 1, shared release
+binary, 2 independent windows. Control arm pins
+`BYVA_TRAIN_RESHAPE_SINGLE_COPY=0`; treatment arm pins `=1`; BOTH arms
+pin `BYVA_TRAIN_GEMM_BACKEND=faer BYVA_TRAIN_GRAPH_ARENA=1
+BYVA_TRAIN_LN_AVX2=1 BYVA_TRAIN_CE_NN_FORM=1` (D-0031 consequence: every
+default flag pinned explicitly on both arms). Parity: bit-identical
+expected (0.000e+00 loss / weight) since the mechanism is a pure memcpy
+removal.
+
+### Disposition rules (fixed before the measurement)
+
+- WIN (>= 10% p50, both windows, parity PASS): default-flip via a new
+  D-00xx entry (unexpected; the identification data predicts 4-5%).
+- PARTIAL (5-10%): record honestly, flag stays opt-in default OFF,
+  close the bundle at identification.
+- FAIL (< 5%): record honestly per D-0008, flag stays opt-in default
+  OFF, close. In both non-WIN cases the simplification remains a
+  strictly-redundant-copy removal with a measured number attached;
+  adoption as a plain cleanup (no perf claim) is recorded as a
+  follow-up option for the maintainer.
+
+### P2 graph-glue bundle - result and disposition (2026-12-07, recorded per D-0008)
+
+Implemented exactly as preregistered: `BYVA_TRAIN_RESHAPE_SINGLE_COPY`
+(opt-in, default OFF, env-enabled) in `Graph::reshape_inner` - the
+`Tensor::reshape` result's buffer is moved into the new node instead of
+being copied a second time. Covered by new unit tests
+(`reshape_single_copy_tests`): flag on/off bit-identity of loss and both
+leaf gradients across forced thread widths {1, 2, 3, 5, 8, 16} in a
+`linear`-like graph (reshape -> batched matmul -> reshape -> sum ->
+backward), plus data/shape preservation under both flag states. Both
+tests pass in the default build AND with the `faer-gemm` feature.
+
+A/B (`training/bench_p2_glue_ab.py`, interleaved 5 pairs x 40 steps,
+TINY protocol, seed 1, shared release binary, both arms pin
+`GEMM_BACKEND=faer GRAPH_ARENA=1 LN_AVX2=1 CE_NN_FORM=1` explicitly,
+2 independent windows):
+
+| Window | control p50 | treatment p50 | ratio | parity (loss/weight) |
+|---|---|---|---|---|
+| 1 | 547.3 ms/step | 494.5 ms/step | 0.903 (-9.7%) | BIT-IDENTICAL 0.000e+00 / 0.000e+00 |
+| 2 | 530.3 ms/step | 506.7 ms/step | 0.955 (-4.5%) | BIT-IDENTICAL 0.000e+00 / 0.000e+00 |
+
+Parity is bit-identical in both windows (11,571,712 params compared per
+paired run; final losses equal to the last bit), confirming the
+mechanism is correctness-neutral by construction.
+
+**Disposition: FAIL/mixed** (per the fixed rules above) - window 1 lands
+in the PARTIAL band (0.903, just above the 0.90 WIN threshold), window 2
+is NON-WIN (0.955). The 10% WIN gate requires >= 10% in BOTH windows.
+Recorded honestly per D-0008: the flag remains opt-in (default OFF), no
+default flip and no D-00xx adoption entry. Nothing is reverted.
+
+Observations (no action taken):
+
+- The measured effect (4.5-9.7%) is LARGER than the pre-registered
+  analytic estimate (~4-5%): removing the second copy also removes its
+  allocator traffic and the extra page-touch of a fresh ~1-4 MB buffer,
+  not just the memcpy. But the effect is not stable across windows on
+  this host (+/-15-30% variance), so it cannot clear a 10% both-windows
+  gate - the same resolution limit that disposed P1.
+- The preregistered follow-up option stands: the single-copy path is a
+  strictly-redundant-copy removal with bit-identical output; adopting it
+  as a plain cleanup (no perf claim) remains available to the
+  maintainer. The legacy double-copy path stays the default until such
+  a decision.
+- The NO-GO items from the preregistration are unchanged: 2D-matmul
+  reshape elimination, add/mul clone fusion, fused slice+head-reshape,
+  drop-graph pooling, arena-owned node storage - all below the gate at
+  this host's variance, individually and bundled.
