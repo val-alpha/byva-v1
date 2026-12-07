@@ -5,6 +5,7 @@ description = "BYVA shard reader, manifest validation, and token packing"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+license.workspace = true
 
 [dependencies]
 thiserror.workspace = true

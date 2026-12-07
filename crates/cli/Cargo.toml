@@ -5,6 +5,7 @@ description = "Command-line interface for BYVA"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+license.workspace = true
 
 [dependencies]
 byva-tokenizer = { path = "../tokenizer" }
@@ -13,6 +14,11 @@ byva-runtime = { path = "../runtime" }
 byva-trainer = { path = "../trainer" }
 byva-convert = { path = "../convert" }
 serde_json.workspace = true
+
+[features]
+# Pass-through: compile the trainer's (and transitively the autodiff
+# crate's) optional faer GEMM backend (opt-in experiment).
+faer-gemm = ["byva-trainer/faer-gemm"]
 
 [lints]
 workspace = true

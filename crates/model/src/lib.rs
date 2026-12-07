@@ -70,7 +70,7 @@ impl ModelConfig {
                 return Err(ConfigError::DimensionMustBePositive { name });
             }
         }
-        if self.d_model % self.n_heads != 0 {
+        if !self.d_model.is_multiple_of(self.n_heads) {
             return Err(ConfigError::DimNotDivisibleByHeads {
                 d_model: self.d_model,
                 n_heads: self.n_heads,

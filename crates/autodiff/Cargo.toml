@@ -5,10 +5,18 @@ description = "BYVA reverse-mode autodiff tape for the Rust training path"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+license.workspace = true
 
 [dependencies]
 byva-tensor = { path = "../tensor" }
 thiserror.workspace = true
+# Optional pure-Rust GEMM backend (experiment, D-0022-safe: MIT OR Apache-2.0).
+# Compiled only under the `faer-gemm` feature AND activated at runtime with
+# `BYVA_TRAIN_GEMM_BACKEND=faer`; the default build ships without it.
+faer = { version = "0.24", optional = true }
+
+[features]
+faer-gemm = ["dep:faer"]
 
 [dev-dependencies]
 proptest = "1.6"

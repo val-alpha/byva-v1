@@ -12,6 +12,7 @@
 //!   per parameter; because the sign and the ratio are both scale-free, no
 //!   bias correction is needed.
 
+use crate::parallel_threads;
 use thiserror::Error;
 
 /// Errors produced by optimizer construction and update steps.
@@ -88,17 +89,41 @@ impl AdamW {
         let t = self.step as f64;
         let bias1 = 1.0 - f64::from(self.config.beta1).powf(t);
         let bias2 = 1.0 - f64::from(self.config.beta2).powf(t);
-        for index in 0..params.len() {
-            self.m[index] =
-                self.config.beta1 * self.m[index] + (1.0 - self.config.beta1) * grads[index];
-            self.v[index] = self.config.beta2 * self.v[index]
-                + (1.0 - self.config.beta2) * grads[index] * grads[index];
-            let m_hat = f64::from(self.m[index]) / bias1;
-            let v_hat = f64::from(self.v[index]) / bias2;
-            let decay = 1.0 - self.config.lr * self.config.weight_decay;
-            params[index] = (f64::from(params[index]) * f64::from(decay)
-                - f64::from(self.config.lr) * m_hat / (v_hat.sqrt() + f64::from(self.config.eps)))
-                as f32;
+        // Every element's update depends only on its own m/v/param/grad, so
+        // partitioning the flat vectors across threads changes nothing about
+        // the computed values (bit-identical to the serial loop). The update
+        // is pure bandwidth + f64 sqrt/div work, so it scales with cores.
+        let threads = parallel_threads();
+        if threads > 1 && params.len() >= 262_144 {
+            let chunk = params.len().div_ceil(threads);
+            let p_chunks: Vec<&mut [f32]> = params.chunks_mut(chunk).collect();
+            let g_chunks: Vec<&[f32]> = grads.chunks(chunk).collect();
+            let m_chunks: Vec<&mut [f32]> = self.m.chunks_mut(chunk).collect();
+            let v_chunks: Vec<&mut [f32]> = self.v.chunks_mut(chunk).collect();
+            let config = self.config.clone();
+            std::thread::scope(|scope| {
+                for (((p, g), m), v) in p_chunks
+                    .into_iter()
+                    .zip(g_chunks)
+                    .zip(m_chunks)
+                    .zip(v_chunks)
+                {
+                    let config = config.clone();
+                    scope.spawn(move || {
+                        adamw_update_slice(p, g, m, v, &config, bias1, bias2);
+                    });
+                }
+            });
+        } else {
+            adamw_update_slice(
+                params,
+                grads,
+                &mut self.m,
+                &mut self.v,
+                &self.config,
+                bias1,
+                bias2,
+            );
         }
         Ok(())
     }
@@ -152,6 +177,31 @@ pub struct AdamWState {
     pub v: Vec<f32>,
     /// Number of update steps taken.
     pub step: u64,
+}
+
+/// One AdamW elementwise update pass over a disjoint slice. Each element's
+/// arithmetic is identical to the historical serial loop (same f32/f64 op
+/// sequence, `decay` hoisted out of the loop - a loop-invariant f32 value),
+/// so results are bit-identical regardless of slicing.
+fn adamw_update_slice(
+    params: &mut [f32],
+    grads: &[f32],
+    m: &mut [f32],
+    v: &mut [f32],
+    config: &AdamWConfig,
+    bias1: f64,
+    bias2: f64,
+) {
+    let decay = 1.0 - config.lr * config.weight_decay;
+    for index in 0..params.len() {
+        m[index] = config.beta1 * m[index] + (1.0 - config.beta1) * grads[index];
+        v[index] = config.beta2 * v[index] + (1.0 - config.beta2) * grads[index] * grads[index];
+        let m_hat = f64::from(m[index]) / bias1;
+        let v_hat = f64::from(v[index]) / bias2;
+        params[index] = (f64::from(params[index]) * f64::from(decay)
+            - f64::from(config.lr) * m_hat / (v_hat.sqrt() + f64::from(config.eps)))
+            as f32;
+    }
 }
 
 fn validate_adamw(config: &AdamWConfig) -> Result<(), OptimError> {
@@ -375,6 +425,127 @@ fn rms(values: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deterministic SplitMix64-style stream (no external RNG). The parallel
+    /// threshold is 262_144 elements, so `n` below forces the multi-threaded
+    /// chunked path on every reasonable CI machine.
+    fn fill_pseudo_random(sink: &mut [f32], seed: u64) {
+        let mut state = seed;
+        for slot in sink.iter_mut() {
+            state = state
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(0xB529_7A4D_3C8E_6FBA);
+            let bits = (state >> 40) | 0x3F80_0000; // [1.0, 2.0) via exponent trick
+            *slot = f32::from_bits(bits as u32) - 1.5;
+        }
+    }
+
+    /// The multi-threaded chunked step must be bit-identical to a serial
+    /// reference replication of the per-element formula (same f32/f64 op
+    /// sequence). Guards the chunking in `AdamW::step` against any future
+    /// edit that would make results depend on thread count or slice bounds.
+    #[test]
+    fn adamw_parallel_step_matches_serial_reference_bitwise() {
+        let n = 300_000usize; // above the 262_144 parallel threshold
+        let config = AdamWConfig {
+            lr: 2e-4,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.01,
+        };
+        let mut params = vec![0.0f32; n];
+        fill_pseudo_random(&mut params, 0x1234_5678_9ABC_DEF0);
+        let grads = vec![0.0f32; n];
+        let mut grad_ref = grads.clone();
+        fill_pseudo_random(&mut grad_ref, 0x0FED_CBA9_8765_4321);
+        let grads = grad_ref;
+
+        let mut optimizer = AdamW::new(config.clone(), n).unwrap_or_else(|e| panic!("{e}"));
+        optimizer
+            .step(&mut params, &grads)
+            .unwrap_or_else(|e| panic!("{e}"));
+        optimizer
+            .step(&mut params, &grads)
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        // Serial reference: exact same arithmetic as `adamw_update_slice`,
+        // replicated here so a regression in either path is caught.
+        let mut ref_params = params.clone();
+        fill_pseudo_random(&mut ref_params, 0x1234_5678_9ABC_DEF0);
+        let mut m = vec![0.0f32; n];
+        let mut v = vec![0.0f32; n];
+        let decay = 1.0 - config.lr * config.weight_decay;
+        for step in 1u64..=2 {
+            let bias1 = 1.0 - f64::from(config.beta1).powf(step as f64);
+            let bias2 = 1.0 - f64::from(config.beta2).powf(step as f64);
+            for i in 0..n {
+                m[i] = config.beta1 * m[i] + (1.0 - config.beta1) * grads[i];
+                v[i] = config.beta2 * v[i] + (1.0 - config.beta2) * grads[i] * grads[i];
+                let m_hat = f64::from(m[i]) / bias1;
+                let v_hat = f64::from(v[i]) / bias2;
+                ref_params[i] = (f64::from(ref_params[i]) * f64::from(decay)
+                    - f64::from(config.lr) * m_hat / (v_hat.sqrt() + f64::from(config.eps)))
+                    as f32;
+            }
+        }
+
+        let state = optimizer.state();
+        assert_eq!(optimizer.steps(), 2, "two updates must have been applied");
+        assert_eq!(ref_params, params, "params diverged from serial reference");
+        assert_eq!(state.m, m, "first moment diverged from serial reference");
+        assert_eq!(state.v, v, "second moment diverged from serial reference");
+    }
+
+    /// One update pass over a flat vector must give the same bits no matter
+    /// how the vector is split into disjoint slices (the core assumption
+    /// behind the parallel AdamW implementation).
+    #[test]
+    fn adamw_update_slice_is_chunk_invariant() {
+        let n = 100_003usize; // deliberately not divisible by the chunk sizes
+        let config = AdamWConfig {
+            lr: 1e-3,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.01,
+        };
+        let mut params = vec![0.0f32; n];
+        fill_pseudo_random(&mut params, 42);
+        let mut grads = vec![0.0f32; n];
+        fill_pseudo_random(&mut grads, 1337);
+        let mut m = vec![0.0f32; n];
+        let mut v = vec![0.0f32; n];
+
+        // Whole-vector pass.
+        adamw_update_slice(&mut params, &grads, &mut m, &mut v, &config, 0.1, 0.001);
+
+        // Same data, split into oddly sized chunks.
+        let mut params2 = params.clone();
+        fill_pseudo_random(&mut params2, 42);
+        let mut m2 = vec![0.0f32; n];
+        let mut v2 = vec![0.0f32; n];
+        for (range, offset) in [
+            (0..40_000, 0usize),
+            (40_000..40_001, 40_000),
+            (40_001..n, 40_001),
+        ] {
+            adamw_update_slice(
+                &mut params2[range.clone()],
+                &grads[range.clone()],
+                &mut m2[range.clone()],
+                &mut v2[range],
+                &config,
+                0.1,
+                0.001,
+            );
+            let _ = offset;
+        }
+
+        assert_eq!(params, params2, "params depend on chunk boundaries");
+        assert_eq!(m, m2, "first moment depends on chunk boundaries");
+        assert_eq!(v, v2, "second moment depends on chunk boundaries");
+    }
 
     #[test]
     fn adamw_first_step_matches_bias_corrected_update() {
@@ -606,5 +777,56 @@ mod tests {
             ),
             Err(OptimError::InvalidConfig { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod thread_determinism_tests {
+    use super::*;
+    use crate::set_forced_parallel_threads;
+
+    static THREAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The AdamW elementwise partition must be bit-identical for every
+    /// parallel width: each element's update touches only its own slot, so
+    /// chunk boundaries may never be observable in the output.
+    #[test]
+    fn adamw_step_bit_identical_across_thread_counts() {
+        let _guard = THREAD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let n = 300_000usize; // above the 262_144 parallel threshold
+        let config = AdamWConfig {
+            lr: 1e-3,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.01,
+        };
+
+        let run = |threads: usize| -> Vec<f32> {
+            set_forced_parallel_threads(threads);
+            let mut optimizer = AdamW::new(config.clone(), n).unwrap_or_else(|e| panic!("{e}"));
+            let mut params: Vec<f32> = (0..n).map(|i| (i as f32 * 0.001) - 100.0).collect();
+            let grads: Vec<f32> = (0..n).map(|i| ((i % 97) as f32) * 0.01 - 0.5).collect();
+            for _ in 0..3 {
+                optimizer
+                    .step(&mut params, &grads)
+                    .unwrap_or_else(|e| panic!("{e}"));
+            }
+            params
+        };
+
+        let baseline = run(1);
+        for &threads in &[2usize, 3, 5, 8, 16] {
+            let candidate = run(threads);
+            assert_eq!(
+                candidate, baseline,
+                "params differ at forced threads={threads}"
+            );
+        }
+        set_forced_parallel_threads(0);
+        let restored = run(0);
+        assert_eq!(restored, baseline, "params differ after hook restore");
     }
 }

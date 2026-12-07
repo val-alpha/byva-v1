@@ -1,0 +1,337 @@
+{
+  "protocol": {
+    "steps_per_run": 40,
+    "pairs": 5,
+    "model_flags": [
+      "--d-model",
+      "256",
+      "--layers",
+      "4",
+      "--heads",
+      "8",
+      "--ffn",
+      "1024",
+      "--vocab",
+      "32768",
+      "--seq-len",
+      "128",
+      "--token-budget",
+      "1024",
+      "--lr",
+      "1e-3",
+      "--warmup",
+      "0",
+      "--floor-ratio",
+      "1.0",
+      "--weight-decay",
+      "0.01",
+      "--eval-every",
+      "1000000",
+      "--log-every",
+      "1",
+      "--seed",
+      "1"
+    ],
+    "seed": 1,
+    "arm_flags": {
+      "control": {
+        "BYVA_TRAIN_GEMM_BACKEND": "faer",
+        "BYVA_TRAIN_GRAPH_ARENA": "1",
+        "BYVA_TRAIN_LN_AVX2": "1",
+        "BYVA_TRAIN_CE_NN_FORM": "1",
+        "BYVA_TRAIN_CE_PROBS_ARENA": "0",
+        "BYVA_TRAIN_GTABLE_ROW_MAJOR": "0"
+      },
+      "treatment": {
+        "BYVA_TRAIN_GEMM_BACKEND": "faer",
+        "BYVA_TRAIN_GRAPH_ARENA": "1",
+        "BYVA_TRAIN_LN_AVX2": "1",
+        "BYVA_TRAIN_CE_NN_FORM": "1",
+        "BYVA_TRAIN_CE_PROBS_ARENA": "1",
+        "BYVA_TRAIN_GTABLE_ROW_MAJOR": "1"
+      }
+    },
+    "shard_and_binary_shared": true,
+    "gate": "preregistered in docs/TRANSFORMER_BLOCK_AUDIT.md P1 section (2026-12-07, before implementation)"
+  },
+  "windows": [
+    {
+      "window": 1,
+      "protocol": {
+        "steps_per_run": 40,
+        "pairs": 5,
+        "model_flags": [
+          "--d-model",
+          "256",
+          "--layers",
+          "4",
+          "--heads",
+          "8",
+          "--ffn",
+          "1024",
+          "--vocab",
+          "32768",
+          "--seq-len",
+          "128",
+          "--token-budget",
+          "1024",
+          "--lr",
+          "1e-3",
+          "--warmup",
+          "0",
+          "--floor-ratio",
+          "1.0",
+          "--weight-decay",
+          "0.01",
+          "--eval-every",
+          "1000000",
+          "--log-every",
+          "1",
+          "--seed",
+          "1"
+        ],
+        "seed": 1,
+        "arm_flags": {
+          "control": {
+            "BYVA_TRAIN_GEMM_BACKEND": "faer",
+            "BYVA_TRAIN_GRAPH_ARENA": "1",
+            "BYVA_TRAIN_LN_AVX2": "1",
+            "BYVA_TRAIN_CE_NN_FORM": "1",
+            "BYVA_TRAIN_CE_PROBS_ARENA": "0",
+            "BYVA_TRAIN_GTABLE_ROW_MAJOR": "0"
+          },
+          "treatment": {
+            "BYVA_TRAIN_GEMM_BACKEND": "faer",
+            "BYVA_TRAIN_GRAPH_ARENA": "1",
+            "BYVA_TRAIN_LN_AVX2": "1",
+            "BYVA_TRAIN_CE_NN_FORM": "1",
+            "BYVA_TRAIN_CE_PROBS_ARENA": "1",
+            "BYVA_TRAIN_GTABLE_ROW_MAJOR": "1"
+          }
+        }
+      },
+      "control": {
+        "runs": 5,
+        "step_seconds_p50": 0.544078,
+        "step_seconds_p95": 0.727953,
+        "step_seconds_mean": 0.56916162,
+        "final_losses": [
+          3.6071,
+          3.6071,
+          3.6071,
+          3.6071,
+          3.6071
+        ]
+      },
+      "treatment": {
+        "runs": 5,
+        "step_seconds_p50": 0.518674,
+        "step_seconds_p95": 0.684516,
+        "step_seconds_mean": 0.538283715,
+        "final_losses": [
+          3.6071,
+          3.6071,
+          3.6071,
+          3.6071,
+          3.6071
+        ]
+      },
+      "p50_ratio_treatment_over_control": 0.9533081653733473,
+      "p50_delta_seconds": 0.025403999999999982,
+      "paired_numeric": [
+        {
+          "steps_compared": 40,
+          "max_abs_loss_diff": 0.0,
+          "final_loss_control": 3.6070502,
+          "final_loss_treatment": 3.6070502,
+          "max_abs_weight_diff": 0.0,
+          "params_compared": 11571712
+        },
+        {
+          "steps_compared": 40,
+          "max_abs_loss_diff": 0.0,
+          "final_loss_control": 3.6070502,
+          "final_loss_treatment": 3.6070502,
+          "max_abs_weight_diff": 0.0,
+          "params_compared": 11571712
+        },
+        {
+          "steps_compared": 40,
+          "max_abs_loss_diff": 0.0,
+          "final_loss_control": 3.6070502,
+          "final_loss_treatment": 3.6070502,
+          "max_abs_weight_diff": 0.0,
+          "params_compared": 11571712
+        },
+        {
+          "steps_compared": 40,
+          "max_abs_loss_diff": 0.0,
+          "final_loss_control": 3.6070502,
+          "final_loss_treatment": 3.6070502,
+          "max_abs_weight_diff": 0.0,
+          "params_compared": 11571712
+        },
+        {
+          "steps_compared": 40,
+          "max_abs_loss_diff": 0.0,
+          "final_loss_control": 3.6070502,
+          "final_loss_treatment": 3.6070502,
+          "max_abs_weight_diff": 0.0,
+          "params_compared": 11571712
+        }
+      ],
+      "worst_max_abs_loss_diff": 0.0,
+      "worst_max_abs_weight_diff": 0.0,
+      "gates": {
+        "loss_abs": 0.005,
+        "weight_abs": 0.001,
+        "win_ratio": 0.9
+      },
+      "parity_pass": true
+    },
+    {
+      "window": 2,
+      "protocol": {
+        "steps_per_run": 40,
+        "pairs": 5,
+        "model_flags": [
+          "--d-model",
+          "256",
+          "--layers",
+          "4",
+          "--heads",
+          "8",
+          "--ffn",
+          "1024",
+          "--vocab",
+          "32768",
+          "--seq-len",
+          "128",
+          "--token-budget",
+          "1024",
+          "--lr",
+          "1e-3",
+          "--warmup",
+          "0",
+          "--floor-ratio",
+          "1.0",
+          "--weight-decay",
+          "0.01",
+          "--eval-every",
+          "1000000",
+          "--log-every",
+          "1",
+          "--seed",
+          "1"
+        ],
+        "seed": 1,
+        "arm_flags": {
+          "control": {
+            "BYVA_TRAIN_GEMM_BACKEND": "faer",
+            "BYVA_TRAIN_GRAPH_ARENA": "1",
+            "BYVA_TRAIN_LN_AVX2": "1",
+            "BYVA_TRAIN_CE_NN_FORM": "1",
+            "BYVA_TRAIN_CE_PROBS_ARENA": "0",
+            "BYVA_TRAIN_GTABLE_ROW_MAJOR": "0"
+          },
+          "treatment": {
+            "BYVA_TRAIN_GEMM_BACKEND": "faer",
+            "BYVA_TRAIN_GRAPH_ARENA": "1",
+            "BYVA_TRAIN_LN_AVX2": "1",
+            "BYVA_TRAIN_CE_NN_FORM": "1",
+            "BYVA_TRAIN_CE_PROBS_ARENA": "1",
+            "BYVA_TRAIN_GTABLE_ROW_MAJOR": "1"
+          }
+        }
+      },
+      "control": {
+        "runs": 5,
+        "step_seconds_p50": 0.530836,
+        "step_seconds_p95": 0.69947,
+        "step_seconds_mean": 0.5509002000000001,
+        "final_losses": [
+          3.6071,
+          3.6071,
+          3.6071,
+          3.6071,
+          3.6071
+        ]
+      },
+      "treatment": {
+        "runs": 5,
+        "step_seconds_p50": 0.516197,
+        "step_seconds_p95": 0.665366,
+        "step_seconds_mean": 0.5282240500000001,
+        "final_losses": [
+          3.6071,
+          3.6071,
+          3.6071,
+          3.6071,
+          3.6071
+        ]
+      },
+      "p50_ratio_treatment_over_control": 0.9724227445011266,
+      "p50_delta_seconds": 0.014638999999999958,
+      "paired_numeric": [
+        {
+          "steps_compared": 40,
+          "max_abs_loss_diff": 0.0,
+          "final_loss_control": 3.6070502,
+          "final_loss_treatment": 3.6070502,
+          "max_abs_weight_diff": 0.0,
+          "params_compared": 11571712
+        },
+        {
+          "steps_compared": 40,
+          "max_abs_loss_diff": 0.0,
+          "final_loss_control": 3.6070502,
+          "final_loss_treatment": 3.6070502,
+          "max_abs_weight_diff": 0.0,
+          "params_compared": 11571712
+        },
+        {
+          "steps_compared": 40,
+          "max_abs_loss_diff": 0.0,
+          "final_loss_control": 3.6070502,
+          "final_loss_treatment": 3.6070502,
+          "max_abs_weight_diff": 0.0,
+          "params_compared": 11571712
+        },
+        {
+          "steps_compared": 40,
+          "max_abs_loss_diff": 0.0,
+          "final_loss_control": 3.6070502,
+          "final_loss_treatment": 3.6070502,
+          "max_abs_weight_diff": 0.0,
+          "params_compared": 11571712
+        },
+        {
+          "steps_compared": 40,
+          "max_abs_loss_diff": 0.0,
+          "final_loss_control": 3.6070502,
+          "final_loss_treatment": 3.6070502,
+          "max_abs_weight_diff": 0.0,
+          "params_compared": 11571712
+        }
+      ],
+      "worst_max_abs_loss_diff": 0.0,
+      "worst_max_abs_weight_diff": 0.0,
+      "gates": {
+        "loss_abs": 0.005,
+        "weight_abs": 0.001,
+        "win_ratio": 0.9
+      },
+      "parity_pass": true
+    }
+  ],
+  "window_verdicts": [
+    "NON-WIN",
+    "NON-WIN"
+  ],
+  "gates": {
+    "loss_abs": 0.005,
+    "weight_abs": 0.001,
+    "win_ratio": 0.9
+  },
+  "decision": "NON-WIN (parity PASS, <5% or mixed) - recorded honestly, flags stay opt-in-off"
+}

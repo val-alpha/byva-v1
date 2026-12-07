@@ -5,6 +5,7 @@ description = "BYVA model configuration and architecture definitions"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+license.workspace = true
 
 [dependencies]
 byva-tokenizer = { path = "../tokenizer" }

@@ -5,6 +5,7 @@ description = "BYVA pure-Rust training loop (method ne2410)"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+license.workspace = true
 
 [dependencies]
 byva-autodiff = { path = "../autodiff" }
@@ -14,6 +15,11 @@ unicode-normalization = "0.1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[features]
+# Pass-through: compile the autodiff crate's optional faer GEMM backend
+# (opt-in experiment; the runtime flag is `BYVA_TRAIN_GEMM_BACKEND=faer`).
+faer-gemm = ["byva-autodiff/faer-gemm"]
 
 [lints]
 workspace = true

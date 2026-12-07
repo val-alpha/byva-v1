@@ -5,6 +5,7 @@ description = "BYVA conversation format, renderer, and streaming parser"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+license.workspace = true
 
 [dependencies]
 byva-tokenizer = { path = "../tokenizer" }
