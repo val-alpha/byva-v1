@@ -11,6 +11,11 @@
 // Build (also performed on demand by training/rust_adamw.py):
 //   rustc --crate-type=cdylib -C opt-level=3 -C target-cpu=native \
 //       -o libadamw_rust.so adamw_rust.rs
+//
+// P6 adds the batched entry `adamw_f32_batch`: one call processes a list of
+// tensors through a virtual flat index (prefix-sum walk), removing the
+// per-call spawn tax measured in the P5 wrapper. Per-element math is
+// unchanged, so the batched entry must stay bit-identical to `adamw_f32`.
 use std::thread;
 
 #[no_mangle]
@@ -80,6 +85,104 @@ pub extern "C" fn adamw_f32(
 }
 
 #[derive(Clone, Copy)]
-struct SendPtr(*mut f32);
-unsafe impl Send for SendPtr {}
-unsafe impl Sync for SendPtr {}
+struct SendPtr<T>(*mut T);
+unsafe impl<T> Send for SendPtr<T> {}
+unsafe impl<T> Sync for SendPtr<T> {}
+
+#[no_mangle]
+pub extern "C" fn adamw_f32_batch(
+    p_ptrs: *const *mut f32,
+    g_ptrs: *const *mut f32,
+    m_ptrs: *const *mut f32,
+    v_ptrs: *const *mut f32,
+    sizes: *const usize,
+    n_tensors: usize,
+    lr: f64,
+    beta1: f64,
+    beta2: f64,
+    eps: f64,
+    wd: f64,
+    step: f64,
+    threads: usize,
+) {
+    if n_tensors == 0 || p_ptrs.is_null() || g_ptrs.is_null() || m_ptrs.is_null()
+        || v_ptrs.is_null() || sizes.is_null()
+    {
+        return;
+    }
+    let lr = lr as f32;
+    let b1 = beta1 as f32;
+    let b2 = beta2 as f32;
+    let eps = eps as f32;
+    let wd = wd as f32;
+    let bc1 = (1.0 - beta1.powf(step)) as f32;
+    let bc2_sqrt = (1.0 - beta2.powf(step)).sqrt() as f32;
+    let step_size = lr / bc1;
+    let wd_factor = 1.0 - lr * wd;
+
+    let mut total = 0usize;
+    for t in 0..n_tensors {
+        total += unsafe { *sizes.add(t) };
+    }
+    if total == 0 {
+        return;
+    }
+    let n_threads = if threads == 0 {
+        thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+    } else {
+        threads
+    };
+    let chunk = total.div_ceil(n_threads);
+
+    thread::scope(|s| {
+        for w in 0..n_threads {
+            let lo = w * chunk;
+            let hi = ((w + 1) * chunk).min(total);
+            if lo >= hi {
+                continue;
+            }
+            let pp = SendPtr(p_ptrs as *mut *mut f32);
+            let gg = SendPtr(g_ptrs as *mut *mut f32);
+            let mm = SendPtr(m_ptrs as *mut *mut f32);
+            let vv = SendPtr(v_ptrs as *mut *mut f32);
+            let ss = SendPtr(sizes as *mut usize);
+            s.spawn(move || unsafe {
+                let mut remaining = hi - lo;
+                let mut pos = lo;
+                let mut t = 0usize;
+                let mut prefix = 0usize;
+                while prefix + *ss.0.add(t) <= pos {
+                    prefix += *ss.0.add(t);
+                    t += 1;
+                }
+                let mut offset = pos - prefix;
+                while remaining > 0 {
+                    let n = *ss.0.add(t);
+                    let take = (n - offset).min(remaining);
+                    let p = (*pp.0.add(t)).add(offset);
+                    let g = (*gg.0.add(t)).add(offset);
+                    let m = (*mm.0.add(t)).add(offset);
+                    let v = (*vv.0.add(t)).add(offset);
+                    for i in 0..take {
+                        let pv = p.add(i);
+                        let gv = g.add(i);
+                        let mv = m.add(i);
+                        let vv2 = v.add(i);
+                        let m_new = *mv * b1 + (1.0 - b1) * *gv;
+                        let v_new = *vv2 * b2 + (1.0 - b2) * *gv * *gv;
+                        *mv = m_new;
+                        *vv2 = v_new;
+                        let denom = (v_new.sqrt() / bc2_sqrt) + eps;
+                        *pv = (*pv * wd_factor) - step_size * (m_new / denom);
+                    }
+                    remaining -= take;
+                    offset += take;
+                    if offset == n {
+                        t += 1;
+                        offset = 0;
+                    }
+                }
+            });
+        }
+    });
+}

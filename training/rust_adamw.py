@@ -11,6 +11,12 @@ training/research/hybrid_adamw (3-step diff 1.46e-04; 300-step plateau
 This is NOT an adopted default and carries no D-record: the default optimizer
 in training/train.py stays torch AdamW; use --optimizer adamw-rust to opt in.
 Limitations: CPU tensors only, fp32 only, no fp16/GradScaler scaling.
+
+P6 batched variant (EXPERIMENT ONLY, same frame): pass batched=True (or
+--optimizer adamw-rust-batch) to issue ONE kernel call per step over all
+tensors (entry adamw_f32_batch) instead of one call per tensor. Per-element
+math is unchanged, so the batched path is required to stay bit-identical to
+the per-tensor path (unit-test enforced).
 """
 
 from __future__ import annotations
@@ -55,14 +61,21 @@ class RustAdamW:
     """torch.optim.AdamW-compatible AdamW backed by the Rust cdylib kernel."""
 
     def __init__(self, params, lr: float = 1e-3, betas=(0.9, 0.999),
-                 eps: float = 1e-8, weight_decay: float = 0.01):
+                 eps: float = 1e-8, weight_decay: float = 0.01,
+                 batched: bool = False):
         library = ctypes.CDLL(str(build_library()))
         library.adamw_f32.argtypes = (
             [ctypes.c_void_p] * 4 + [ctypes.c_size_t]
             + [ctypes.c_double] * 6 + [ctypes.c_size_t]
         )
         library.adamw_f32.restype = None
+        library.adamw_f32_batch.argtypes = (
+            [ctypes.c_void_p] * 5 + [ctypes.c_size_t]
+            + [ctypes.c_double] * 6 + [ctypes.c_size_t]
+        )
+        library.adamw_f32_batch.restype = None
         self._lib = library
+        self.batched = batched
         self.params = [p for p in params if p.requires_grad]
         self.lr = lr
         self.betas = tuple(betas)
@@ -93,19 +106,49 @@ class RustAdamW:
 
     @torch.no_grad()
     def step(self) -> None:
-        for index, p in enumerate(self.params):
-            grad = p.grad
-            if grad is None:
-                continue
-            entry = self.state[index]
-            entry["step"] += 1
-            self._lib.adamw_f32(
-                p.data_ptr(), grad.data_ptr(),
-                entry["exp_avg"].data_ptr(), entry["exp_avg_sq"].data_ptr(),
-                p.numel(),
+        active = [
+            (index, p) for index, p in enumerate(self.params) if p.grad is not None
+        ]
+        if not active:
+            return
+        for index, _ in active:
+            self.state[index]["step"] += 1
+        if not self.batched:
+            for index, p in active:
+                entry = self.state[index]
+                self._lib.adamw_f32(
+                    p.data_ptr(), p.grad.data_ptr(),
+                    entry["exp_avg"].data_ptr(), entry["exp_avg_sq"].data_ptr(),
+                    p.numel(),
+                    self.lr, self.betas[0], self.betas[1],
+                    self.eps, self.weight_decay,
+                    float(entry["step"]), 0,
+                )
+            return
+        groups: dict[int, list[tuple[int, torch.Tensor]]] = {}
+        for index, p in active:
+            groups.setdefault(self.state[index]["step"], []).append((index, p))
+        for step, members in groups.items():
+            count = len(members)
+            p_array = (ctypes.c_void_p * count)(*(p.data_ptr() for _, p in members))
+            g_array = (ctypes.c_void_p * count)(*(p.grad.data_ptr() for _, p in members))
+            m_array = (ctypes.c_void_p * count)(
+                *(self.state[index]["exp_avg"].data_ptr() for index, _ in members)
+            )
+            v_array = (ctypes.c_void_p * count)(
+                *(self.state[index]["exp_avg_sq"].data_ptr() for index, _ in members)
+            )
+            sizes = (ctypes.c_size_t * count)(*(p.numel() for _, p in members))
+            self._lib.adamw_f32_batch(
+                ctypes.cast(p_array, ctypes.c_void_p),
+                ctypes.cast(g_array, ctypes.c_void_p),
+                ctypes.cast(m_array, ctypes.c_void_p),
+                ctypes.cast(v_array, ctypes.c_void_p),
+                ctypes.cast(sizes, ctypes.c_void_p),
+                count,
                 self.lr, self.betas[0], self.betas[1],
                 self.eps, self.weight_decay,
-                float(entry["step"]), 0,
+                float(step), 0,
             )
 
     def state_dict(self) -> dict:
