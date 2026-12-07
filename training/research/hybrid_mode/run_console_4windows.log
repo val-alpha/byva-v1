@@ -1,0 +1,45 @@
+=== START shape=tiny window=1 11:36:46 ===
+/home/appuser/.local/lib/python3.12/site-packages/torch/_subclasses/functional_tensor.py:377: UserWarning: Failed to initialize NumPy: No module named 'numpy' (Triggered internally at /__w/pytorch/pytorch/torch/csrc/utils/tensor_numpy.cpp:82.)
+  cpu = _conversion_method_template(device=torch.device("cpu"))
+[tiny w1 pair 1] torch p50 278.0 ms vs hybrid p50 291.3 ms ratio 1.048 (loss diff 3.97e-03, weight diff 2.85e-03)
+[tiny w1 pair 2] torch p50 307.9 ms vs hybrid p50 260.6 ms ratio 0.846 (loss diff 3.97e-03, weight diff 2.85e-03)
+[tiny w1 pair 3] torch p50 307.8 ms vs hybrid p50 255.0 ms ratio 0.828 (loss diff 3.97e-03, weight diff 2.85e-03)
+[tiny w1 pair 4] torch p50 287.1 ms vs hybrid p50 279.6 ms ratio 0.974 (loss diff 3.97e-03, weight diff 2.85e-03)
+[tiny w1 pair 5] torch p50 291.3 ms vs hybrid p50 270.0 ms ratio 0.927 (loss diff 3.97e-03, weight diff 2.85e-03)
+
+window median ratio: 0.927 -> /workspace/github__val-alpha__byva-v1/training/research/hybrid_mode/work_tiny_w1/hybrid_tiny_w1.json
+=== END shape=tiny window=1 rc=0 11:37:47 ===
+=== START shape=tiny window=2 11:37:47 ===
+/home/appuser/.local/lib/python3.12/site-packages/torch/_subclasses/functional_tensor.py:377: UserWarning: Failed to initialize NumPy: No module named 'numpy' (Triggered internally at /__w/pytorch/pytorch/torch/csrc/utils/tensor_numpy.cpp:82.)
+  cpu = _conversion_method_template(device=torch.device("cpu"))
+[tiny w2 pair 1] torch p50 297.0 ms vs hybrid p50 278.1 ms ratio 0.936 (loss diff 3.97e-03, weight diff 2.85e-03)
+[tiny w2 pair 2] torch p50 306.8 ms vs hybrid p50 257.6 ms ratio 0.840 (loss diff 3.97e-03, weight diff 2.85e-03)
+[tiny w2 pair 3] torch p50 289.8 ms vs hybrid p50 250.0 ms ratio 0.863 (loss diff 3.97e-03, weight diff 2.85e-03)
+[tiny w2 pair 4] torch p50 314.4 ms vs hybrid p50 267.6 ms ratio 0.851 (loss diff 3.97e-03, weight diff 2.85e-03)
+[tiny w2 pair 5] torch p50 309.1 ms vs hybrid p50 269.4 ms ratio 0.872 (loss diff 3.97e-03, weight diff 2.85e-03)
+
+window median ratio: 0.863 -> /workspace/github__val-alpha__byva-v1/training/research/hybrid_mode/work_tiny_w2/hybrid_tiny_w2.json
+=== END shape=tiny window=2 rc=0 11:38:49 ===
+=== START shape=small window=1 11:38:49 ===
+/home/appuser/.local/lib/python3.12/site-packages/torch/_subclasses/functional_tensor.py:377: UserWarning: Failed to initialize NumPy: No module named 'numpy' (Triggered internally at /__w/pytorch/pytorch/torch/csrc/utils/tensor_numpy.cpp:82.)
+  cpu = _conversion_method_template(device=torch.device("cpu"))
+[small w1 pair 1] torch p50 743.8 ms vs hybrid p50 687.7 ms ratio 0.925 (loss diff 1.91e-05, weight diff 7.17e-05)
+[small w1 pair 2] torch p50 786.9 ms vs hybrid p50 709.0 ms ratio 0.901 (loss diff 1.91e-05, weight diff 7.17e-05)
+[small w1 pair 3] torch p50 762.5 ms vs hybrid p50 683.9 ms ratio 0.897 (loss diff 1.91e-05, weight diff 7.17e-05)
+[small w1 pair 4] torch p50 760.8 ms vs hybrid p50 726.4 ms ratio 0.955 (loss diff 1.91e-05, weight diff 7.17e-05)
+[small w1 pair 5] torch p50 772.4 ms vs hybrid p50 649.3 ms ratio 0.841 (loss diff 1.91e-05, weight diff 7.17e-05)
+
+window median ratio: 0.901 -> /workspace/github__val-alpha__byva-v1/training/research/hybrid_mode/work_small_w1/hybrid_small_w1.json
+=== END shape=small window=1 rc=0 11:41:23 ===
+=== START shape=small window=2 11:41:23 ===
+/home/appuser/.local/lib/python3.12/site-packages/torch/_subclasses/functional_tensor.py:377: UserWarning: Failed to initialize NumPy: No module named 'numpy' (Triggered internally at /__w/pytorch/pytorch/torch/csrc/utils/tensor_numpy.cpp:82.)
+  cpu = _conversion_method_template(device=torch.device("cpu"))
+[small w2 pair 1] torch p50 758.5 ms vs hybrid p50 714.2 ms ratio 0.941 (loss diff 1.91e-05, weight diff 7.17e-05)
+[small w2 pair 2] torch p50 748.7 ms vs hybrid p50 689.7 ms ratio 0.921 (loss diff 1.91e-05, weight diff 7.17e-05)
+[small w2 pair 3] torch p50 780.0 ms vs hybrid p50 711.8 ms ratio 0.913 (loss diff 1.91e-05, weight diff 7.17e-05)
+[small w2 pair 4] torch p50 749.4 ms vs hybrid p50 692.3 ms ratio 0.924 (loss diff 1.91e-05, weight diff 7.17e-05)
+[small w2 pair 5] torch p50 739.8 ms vs hybrid p50 699.1 ms ratio 0.945 (loss diff 1.91e-05, weight diff 7.17e-05)
+
+window median ratio: 0.924 -> /workspace/github__val-alpha__byva-v1/training/research/hybrid_mode/work_small_w2/hybrid_small_w2.json
+=== END shape=small window=2 rc=0 11:43:57 ===
+ALL_WINDOWS_DONE
