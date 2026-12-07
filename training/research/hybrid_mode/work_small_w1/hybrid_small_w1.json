@@ -1,0 +1,68 @@
+{
+  "experiment": "P5 hybrid optimizer mode A/B (EXPERIMENTAL, not an adoption)",
+  "preregistration": "docs/TRANSFORMER_BLOCK_AUDIT.md P5 section (2026-12-07)",
+  "shape": "small",
+  "window": 1,
+  "num_pairs": 5,
+  "steps_per_pair": 20,
+  "seq_len": 128,
+  "token_budget": 1024,
+  "torch_version": "2.15.0+cpu",
+  "torch_threads": 5,
+  "cpu": "x86_64",
+  "pairs": [
+    {
+      "pair": 1,
+      "torch_p50_ms": 743.8095609995798,
+      "hybrid_p50_ms": 687.6908400008688,
+      "ratio": 0.9245522994847026,
+      "loss_diff": 1.9073486328125e-05,
+      "weight_diff": 7.165782153606415e-05,
+      "torch_final_loss": 4.302582263946533,
+      "hybrid_final_loss": 4.302584648132324
+    },
+    {
+      "pair": 2,
+      "torch_p50_ms": 786.931156000719,
+      "hybrid_p50_ms": 708.9950869994937,
+      "ratio": 0.9009620239242959,
+      "loss_diff": 1.9073486328125e-05,
+      "weight_diff": 7.165782153606415e-05,
+      "torch_final_loss": 4.302582263946533,
+      "hybrid_final_loss": 4.302584648132324
+    },
+    {
+      "pair": 3,
+      "torch_p50_ms": 762.5173360011104,
+      "hybrid_p50_ms": 683.9414709993434,
+      "ratio": 0.8969520281153942,
+      "loss_diff": 1.9073486328125e-05,
+      "weight_diff": 7.165782153606415e-05,
+      "torch_final_loss": 4.302582263946533,
+      "hybrid_final_loss": 4.302584648132324
+    },
+    {
+      "pair": 4,
+      "torch_p50_ms": 760.7837609994021,
+      "hybrid_p50_ms": 726.4238049992855,
+      "ratio": 0.9548361074965904,
+      "loss_diff": 1.9073486328125e-05,
+      "weight_diff": 7.165782153606415e-05,
+      "torch_final_loss": 4.302582263946533,
+      "hybrid_final_loss": 4.302584648132324
+    },
+    {
+      "pair": 5,
+      "torch_p50_ms": 772.4123439984396,
+      "hybrid_p50_ms": 649.2733140003111,
+      "ratio": 0.8405786352912334,
+      "loss_diff": 1.9073486328125e-05,
+      "weight_diff": 7.165782153606415e-05,
+      "torch_final_loss": 4.302582263946533,
+      "hybrid_final_loss": 4.302584648132324
+    }
+  ],
+  "window_median_ratio": 0.9009620239242959,
+  "max_loss_diff": 1.9073486328125e-05,
+  "max_weight_diff": 7.165782153606415e-05
+}

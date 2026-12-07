@@ -1,0 +1,68 @@
+{
+  "experiment": "P5 hybrid optimizer mode A/B (EXPERIMENTAL, not an adoption)",
+  "preregistration": "docs/TRANSFORMER_BLOCK_AUDIT.md P5 section (2026-12-07)",
+  "shape": "tiny",
+  "window": 1,
+  "num_pairs": 5,
+  "steps_per_pair": 20,
+  "seq_len": 128,
+  "token_budget": 1024,
+  "torch_version": "2.15.0+cpu",
+  "torch_threads": 5,
+  "cpu": "x86_64",
+  "pairs": [
+    {
+      "pair": 1,
+      "torch_p50_ms": 278.0162590006512,
+      "hybrid_p50_ms": 291.2828549997357,
+      "ratio": 1.0477187774800374,
+      "loss_diff": 0.003973484039306641,
+      "weight_diff": 0.0028520915657281876,
+      "torch_final_loss": 4.655566215515137,
+      "hybrid_final_loss": 4.657154083251953
+    },
+    {
+      "pair": 2,
+      "torch_p50_ms": 307.89011100023345,
+      "hybrid_p50_ms": 260.602251999444,
+      "ratio": 0.8464131931773748,
+      "loss_diff": 0.003973484039306641,
+      "weight_diff": 0.0028520915657281876,
+      "torch_final_loss": 4.655566215515137,
+      "hybrid_final_loss": 4.657154083251953
+    },
+    {
+      "pair": 3,
+      "torch_p50_ms": 307.8104270007316,
+      "hybrid_p50_ms": 254.9862839987327,
+      "ratio": 0.8283874152129572,
+      "loss_diff": 0.003973484039306641,
+      "weight_diff": 0.0028520915657281876,
+      "torch_final_loss": 4.655566215515137,
+      "hybrid_final_loss": 4.657154083251953
+    },
+    {
+      "pair": 4,
+      "torch_p50_ms": 287.11394899983134,
+      "hybrid_p50_ms": 279.63782000006177,
+      "ratio": 0.9739611083828812,
+      "loss_diff": 0.003973484039306641,
+      "weight_diff": 0.0028520915657281876,
+      "torch_final_loss": 4.655566215515137,
+      "hybrid_final_loss": 4.657154083251953
+    },
+    {
+      "pair": 5,
+      "torch_p50_ms": 291.3458260009065,
+      "hybrid_p50_ms": 269.9584540005162,
+      "ratio": 0.9265911158091423,
+      "loss_diff": 0.003973484039306641,
+      "weight_diff": 0.0028520915657281876,
+      "torch_final_loss": 4.655566215515137,
+      "hybrid_final_loss": 4.657154083251953
+    }
+  ],
+  "window_median_ratio": 0.9265911158091423,
+  "max_loss_diff": 0.003973484039306641,
+  "max_weight_diff": 0.0028520915657281876
+}
