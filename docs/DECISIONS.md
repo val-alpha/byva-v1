@@ -2,28 +2,28 @@
 
 Add dated entries for material decisions. Record superseded decisions rather than silently rewriting history.
 
-## D-0001 — Project scope and provenance
+## D-0001: Project scope and provenance
 - Status: Accepted
 - Date: 2026-11-26
 - Decision: BYVA parameters are created through pretraining from random initialization. No third-party pretrained weights or model checkpoints are permitted.
 - Rationale: The project requires genuine from-scratch pretraining, not fine-tuning or repackaging.
 - Consequences: Training provenance, dataset manifests, and checkpoint lineage must be auditable.
 
-## D-0002 — Rust-native inference boundary
+## D-0002: Rust-native inference boundary
 - Status: Accepted
 - Date: 2026-11-26
 - Decision: Tokenization, BYVA formatting, checkpoint loading, sampling, KV cache, quantization, and inference execution are implemented in Rust. PyTorch may be used for training-time tensor operations and autograd only.
 - Rationale: Inference must not depend on another model runtime.
 - Consequences: Training-to-Rust numerical parity and a documented checkpoint interchange format are required gates.
 
-## D-0003 — Workspace and crate boundaries
+## D-0003: Workspace and crate boundaries
 - Status: Accepted
 - Date: 2026-11-26
 - Decision: Use one Cargo workspace with six crates: tokenizer, format, model, runtime, convert, and cli.
 - Rationale: The boundaries separate serialized formats, model semantics, execution, conversion, and user-facing commands.
 - Consequences: Cross-crate dependencies must remain directed and minimal. Shared dependency versions belong in the workspace manifest.
 
-## D-0004 — Rust toolchain and baseline quality
+## D-0004: Rust toolchain and baseline quality
 - Status: Accepted
 - Date: 2026-11-26
 - Decision: Use stable Rust, Rust 2024 edition, a declared Rust 1.85 minimum, workspace lint configuration, rustfmt, Clippy, and GitHub Actions checks.
@@ -34,104 +34,104 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   compile the tier; runtime dispatch keeps older CPUs fully supported (the tier only activates
   when the CPU probes `avx512f`, and `BYVA_TRAIN_AVX512=0` disables it outright).
 
-## D-0005 — GPU backend strategy
+## D-0005: GPU backend strategy
 - Status: Provisional
 - Date: 2026-11-26
 - Decision: Keep backend selection behind a Rust runtime abstraction. Investigate direct CUDA Driver API access for NVIDIA and wgpu for Vulkan/Metal, with CPU fallback. Do not use a third-party model inference runtime.
 - Rationale: Keep inference orchestration and kernels under BYVA control while providing a possible path across T4, Vulkan, and Apple hardware.
 - Consequences: Driver availability, supported operations, memory behavior, and performance must be experimentally validated. CUDA and wgpu support must not be claimed before hardware tests pass. Revise this decision if direct-driver constraints make a backend impractical.
 
-## D-0006 — CPU safety and unsafe code
+## D-0006: CPU safety and unsafe code
 - Status: Accepted
 - Date: 2026-11-26
 - Decision: Keep unsafe code limited to the smallest hardware-specific boundaries. Every unsafe block requires an adjacent SAFETY comment; malformed inputs and integer/offset calculations must be handled without panics.
 - Rationale: SIMD and low-level memory operations can require unsafe Rust, but must not weaken parser, loader, or public API safety.
 - Consequences: Safe reference implementations and tests must exist for optimized paths.
 
-## D-0007 — Repository artifact hygiene
+## D-0007: Repository artifact hygiene
 - Status: Accepted
 - Date: 2026-11-26
 - Decision: Do not commit raw/processed corpora, checkpoints, model binaries, or secrets. Track source manifests, scripts, and small reproducible fixtures instead.
 - Rationale: Large and sensitive artifacts need explicit storage and provenance controls.
 - Consequences: Data and training workflows must document external storage and checksum conventions.
 
-## D-0008 — Phase gates and truthfulness
+## D-0008: Phase gates and truthfulness
 - Status: Accepted
 - Date: 2026-11-26
 - Decision: Commit each phase separately after evaluating its stated checks. Reports distinguish implemented, tested, and not-yet-validated work.
 - Rationale: Repository state must not imply validation that has not occurred.
 - Consequences: A failing gate blocks the next phase unless an explicit exception is documented and approved.
 
-## D-0009 — Repository license metadata
+## D-0009: Repository license metadata
 - Status: Open
 - Date: 2026-11-26
 - Decision: Do not declare a package or repository license until the repository owner selects one.
 - Rationale: A public GitHub repository is not, by itself, an indication that its contents are licensed for reuse.
 - Consequences: License metadata and any LICENSE file remain intentionally absent. Dataset license review in Phase 2 remains mandatory regardless of the repository license.
 
-## D-0010 — CPU-first benchmarking policy
+## D-0010: CPU-first benchmarking policy
 - Status: Accepted
 - Date: 2026-11-26
 - Decision: Reproducible Criterion benchmarks live in `crates/*/benches` and are recorded per environment in docs/PERFORMANCE.md, starting with a CPU-only baseline for tokenizer and format on a small-model merge table (8k merges). GPU numbers are recorded only after capability detection and validation on real hardware; a backend without measured runs is never described as supported or fast.
 - Rationale: CPU is the correctness baseline and the only hardware available in the current environment; early baselines catch tokenization/parsing regressions before inference exists.
 - Consequences: Benchmarks compile in CI via workspace checks but are not run in CI; recorded numbers must state toolchain, CPU, and date. Phase 7 replaces these entries with reproducible Criterion plus end-to-end benchmarks.
 
-## D-0011 — Dataset admission requires primary-source license verification
+## D-0011: Dataset admission requires primary-source license verification
 - Status: Accepted
 - Date: 2026-11-26
 - Decision: A dataset enters the BYVA corpus only after its license is read from the dataset's own metadata with the dataset sha recorded at retrieval time, and its redistribution obligations (attribution, share-alike) are noted in docs/DATA.md. Synthetic-data caveats are recorded explicitly.
 - Rationale: Third-party license summaries drift and can be wrong; provenance must be auditable from the primary source.
 - Consequences: Phase 2 review verified TinyStories (CDLA-Sharing-1.0, synthetic), allenai/c4 (ODC-BY 1.0), and wikimedia/wikipedia (CC BY-SA 3.0 + GFDL) via the Hugging Face dataset API on 2026-11-26 because the Exa connector was unavailable; that substitution is recorded as such. Unreviewed sources stay unadmitted.
 
-## D-0012 — Shards are deterministic and manifests are portable
+## D-0012: Shards are deterministic and manifests are portable
 - Status: Accepted
 - Date: 2026-11-26
-- Decision: The shard pipeline (training/byva_data.py) normalizes (NFC), filters by length, deduplicates by SHA-256, sorts by content-hash id, and emits canonical-JSON shards whose output depends only on the document set — never on input order, file grouping, or absolute paths. Manifests record file names (not paths), per-shard sha256 and byte counts, config, and stats. Determinism is enforced in CI by a frozen fixture regression test.
+- Decision: The shard pipeline (training/byva_data.py) normalizes (NFC), filters by length, deduplicates by SHA-256, sorts by content-hash id, and emits canonical-JSON shards whose output depends only on the document set, never on input order, file grouping, or absolute paths. Manifests record file names (not paths), per-shard sha256 and byte counts, config, and stats. Determinism is enforced in CI by a frozen fixture regression test.
 - Rationale: Reproducible shards are the Phase 2 gate; nondeterministic preprocessing would make training runs incomparable.
 - Consequences: Any change to normalization, filtering, hashing, or canonical-JSON encoding that alters output must update the frozen fixture and its expected manifest in the same commit, with the change called out in the gate report.
 
-## D-0013 — Decoder-only architecture and two frozen configurations
+## D-0013: Decoder-only architecture and two frozen configurations
 - Status: Accepted
 - Date: 2026-11-27
 - Decision: BYVA is a decoder-only transformer with pre-norm blocks, causal multi-head attention, GELU MLP (attention/MLP linears without bias), learned absolute positions, and tied token-embedding/output weights by default. Two configurations are frozen in crates/model: SMALL (d=512, 8 layers, 8 heads, ffn 2048, seq 1024; 42,484,736 params) as the Colab T4 training target, and TINY (d=256, 4 layers, 8 heads, ffn 1024, seq 512; 11,670,016 params) for CPU/CI smoke runs and benchmarks. The Python trainer mirrors the Rust ModelConfig, and cross-checking tests pin the parameter counts on both sides.
 - Rationale: The T4 16GB target is memory- and throughput-constrained; a ~42M model trains comfortably with FP16 and leaves room for activations, while TINY keeps gates runnable on CPU-only hardware. Weight tying saves the 16.8M-parameter output projection.
 - Consequences: Phase 4 conversion and the Phase 5 Rust runtime must implement exactly this layout; any architecture change updates both sides plus the frozen golden counts in the same commit.
 
-## D-0014 — Resumable training checkpoint format
+## D-0014: Resumable training checkpoint format
 - Status: Accepted
 - Date: 2026-11-27
 - Decision: Training checkpoints use format `byva-train-checkpoint-v1` and store step, model state, optimizer state, torch and Python RNG states, the model config, and the loss history. Resuming must reproduce the uninterrupted run exactly; this is enforced by a test that compares loss histories.
 - Rationale: Phase 3's gate requires resumable checkpoints, and Colab sessions die mid-run; a checkpoint that loses RNG or optimizer state would silently fork the training trajectory.
 - Consequences: Checkpoints stay out of Git (D-0007). Adding fields requires bumping the format version and rejecting unknown formats with a typed error.
 
-## D-0015 — Dataset smoke runs use byte-level ids until the BPE vocab exists
+## D-0015: Dataset smoke runs use byte-level ids until the BPE vocab exists
 - Status: Accepted
 - Date: 2026-11-27
 - Decision: Until a 32,768-merge BPE table is trained from BYVA shards, dataset smoke trainings encode UTF-8 bytes directly (ids 0..255) inside the full-size vocabulary. Production pretraining uses only the trained tokenizer artifact, never raw bytes.
 - Rationale: ModelConfig pins the production vocabulary range, and no tokenizer artifact at that size exists yet; byte-level smokes still exercise the full training/checkpoint/generation path on real data without blocking on tokenizer training.
 - Consequences: Smoke loss numbers are byte-level and are not comparable to future BPE numbers; reports must label which encoding produced a number. Training the BPE table on Phase 2 shards is a prerequisite for the real T4 run.
 
-## D-0016 — Bilingual language focus: Indonesian + English only
+## D-0016: Bilingual language focus (Indonesian + English only)
 - Status: Accepted
 - Date: 2026-11-27
 - Decision: BYVA is trained as a bilingual Indonesian/English model. Only per-language configs of verified sources are admitted (c4 `id`, wikipedia `20231101.id`/`20231101.en`, OSCAR-2301 `id`/`en`, FineWeb/FineWeb-Edu English, TinyStories English). Multilingual dumps are consumed exclusively through their id/en subsets, and no other language enters pretraining.
 - Rationale: A small (~42M) model has limited capacity; concentrating it on two languages maximizes measured quality, Indonesian is the project's primary audience, and English data provides the strongest public capability signal that transfers.
 - Consequences: Mixture weights (id:en ratio) are decided per training run and recorded in the run manifest; added sources must fit the two-language scope or be rejected. OSCAR-2301 sampling is blocked on Hub authentication (HTTP 401) and stays pending until an HF token is provided.
 
-## D-0017 — BPE trainer determinism contract and Python tokenizer mirror
+## D-0017: BPE trainer determinism contract and Python tokenizer mirror
 - Status: Accepted
 - Date: 2026-11-27
 - Decision: The 32,768-merge BPE table is trained by `training/train_bpe.py` (pure stdlib) directly on Phase 2 shard documents with no pre-tokenization boundary, matching `Tokenizer::encode_bytes`. Determinism is contractual: pair counts are aggregated over the document set (input order never matters), each step merges the pair with the highest count, ties broken by (left, right) ascending, and occurrences are replaced left-to-right without overlap. `training/byva_tokenizer.py` mirrors the Rust encode/decode/validate semantics for training-time use, and a golden artifact trained on the smoke fixture (`crates/tokenizer/tests/golden/bpe_smoke_v1.json`) must regenerate byte-identically in Python and round-trip through the Rust tokenizer in CI.
 - Rationale: Training/serve segment mismatch would silently corrupt the model; D-0015 makes the trained table a prerequisite for the real T4 run, so its determinism must be pinned cross-language now.
-- Consequences: Any change to the Rust encoder or the Python mirror that alters segmentation must update both sides and regenerate the golden fixture in the same commit. The exact incremental trainer is memory-bounded (index scales with corpus size); corpora beyond a few tens of MB need a scaled trainer before the 32k table can be trained on them — recorded as an open Phase 3/8 hardware item.
+- Consequences: Any change to the Rust encoder or the Python mirror that alters segmentation must update both sides and regenerate the golden fixture in the same commit. The exact incremental trainer is memory-bounded (index scales with corpus size); corpora beyond a few tens of MB need a scaled trainer before the 32k table can be trained on them, recorded as an open Phase 3/8 hardware item.
 
-## D-0018 — Checkpoint format v2: FP16 GradScaler state, fp16 and gradient-accumulation training
+## D-0018: Checkpoint format v2 (FP16 GradScaler state, fp16 and gradient-accumulation training)
 - Status: Accepted
 - Date: 2026-11-27
 - Decision: `byva-train-checkpoint-v2` extends v1 with the GradScaler state (null when FP16 is off); the loader accepts v1 and v2 and rejects unknown formats. The reference trainer gains `--config {tiny,small}` (frozen D-0013 configurations), `--tokenizer <artifact>` (production BPE path; byte-level stays the explicit fallback per D-0015), `--device`, `--fp16` (CUDA autocast + GradScaler), and `--grad-accum N` (per-micro-batch backward, loss history records the accumulated mean cross-entropy so it is comparable across accumulation factors).
 - Rationale: The T4 gate requires a real FP16 run of the SMALL config, and Colab sessions die mid-run; a resumed run that drops scaler state would fork the loss trajectory exactly like lost RNG state.
 - Consequences: Phase 4 conversion must accept v2 checkpoints; resuming an FP16 run requires a v2 checkpoint (v1 loads only for FP32). Any further field addition bumps the format again per D-0014.
-## D-0019 — CPU-first performance budget and quality guardrails
+## D-0019: CPU-first performance budget and quality guardrails
 
 - Status: Accepted
 - Date: 2026-11-28
@@ -154,7 +154,7 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   docs/PERFORMANCE.md when Phase 5 lands; budgets may be revised only with
   measured evidence, never by editing the target silently.
 
-## D-0020 — Reconciliation of the parallel BPE trainers; exact byte-level trainer is canonical
+## D-0020: Reconciliation of the parallel BPE trainers; exact byte-level trainer is canonical
 
 - Status: Accepted
 - Date: 2026-11-28
@@ -162,7 +162,7 @@ Add dated entries for material decisions. Record superseded decisions rather tha
 - Rationale: two live trainers with a duplicated D-0017 would let training and serving segmentation drift; the serving side is the fixed point, so the trainer must follow it.
 - Consequences: all future vocabulary training uses the canonical trainer path (scaled Rust trainer for large corpora, D-0021); any trainer change must keep the cross-language golden fixture byte-identical; artifact replacement requires a new manifest and updated Rust integration tests in the same commit.
 
-## D-0021 — Scaled Rust trainer for production corpora
+## D-0021: Scaled Rust trainer for production corpora
 
 - Status: Accepted
 - Date: 2026-11-28
@@ -170,19 +170,19 @@ Add dated entries for material decisions. Record superseded decisions rather tha
 - Rationale: the Python exact trainer peaked near the sandbox RAM ceiling on a 20 MB corpus, so the 99 MB local corpus (and later full shards) cannot train in Python; a second implementation only stays safe if byte-identity is enforced, not assumed.
 - Consequences: any change to either trainer must keep the golden fixture byte-identical and re-verify cross-language equivalence on a multi-hundred-merge corpus; the Rust trainer's input JSONL is NFC-normalized at read time, matching `load_shard_texts`; production artifact retraining (D-0020) uses this trainer.
 
-## D-0022 — Pure-Rust training path; method named ne2410; two-option optimizer policy (AdamW default, SignTrust behind a flag)
+## D-0022: Pure-Rust training path; method named ne2410; two-option optimizer policy (AdamW default, SignTrust behind a flag)
 
 - Status: Accepted
 - Date: 2026-11-28
-- Decision: Model pretraining gains a second, BYVA-owned implementation in pure Rust: a minimal tensor/autodiff engine and a training loop authored in this repository, with no Python and no PyTorch/libtorch dependency on the training path. Execution is CPU-only by default; a GPU backend (wgpu and/or cudarc, feature-gated) may be selected at runtime only when it is compiled in, initializes successfully on the machine, and is explicitly requested or auto-detected; otherwise training runs on CPU. The PyTorch trainer (`training/train.py`) remains in the repository as the numerical reference until the Rust trainer passes a recorded parity gate on a TINY smoke run (same shards, same tokenizer artifact, comparable loss curve); after that its role is reference-only. The training method is BYVA-owned and named **ne2410** (user-named 2026-11-28, replacing the working name "Kilat"; CLI flag `--method ne2410`): a compiled static step program (K1), fused kernels including tied-logit-free cross-entropy (K2), a two-option optimizer policy (below), and constant-FLOPs token-budget batching (K4); each component's speed/quality target is an acceptance bar measured against the recorded PyTorch baseline, never a claim. **Optimizer policy (two options, user decision 2026-11-28):** Option 1 — AdamW (decoupled weight decay, fp32 master weights, global-norm gradient clipping) is the default optimizer and the parity baseline. Option 2 — SignTrust, BYVA's own optimizer design (K3), selectable via `--optimizer signtrust`: one EMA momentum buffer per parameter (half of AdamW's optimizer state), update `w -= lr · sign(m) · c_l` with per-layer trust ratio `c_l = rms(w_l)/rms(m_l)` clamped to a fixed band (zero-norm convention: ratio 1), decoupled weight decay, fully deterministic. SignTrust may become the default only after its recorded gate passes: equal-or-better held-out loss vs AdamW at equal wall-clock; the clamp band is fixed in this decision's first revision after the first measured comparison. All training claims for the Rust path remain subject to D-0008 truthfulness rules. Full design, research notes (Lion arXiv:2302.06675; LARS/LAMB arXiv:1904.00962, trust-ratio clipping arXiv:2011.13584; small-batch caution arXiv:2509.01440), and milestones R0–R7: `docs/PROPOSAL_RUST_TRAINING.md`.
+- Decision: Model pretraining gains a second, BYVA-owned implementation in pure Rust: a minimal tensor/autodiff engine and a training loop authored in this repository, with no Python and no PyTorch/libtorch dependency on the training path. Execution is CPU-only by default; a GPU backend (wgpu and/or cudarc, feature-gated) may be selected at runtime only when it is compiled in, initializes successfully on the machine, and is explicitly requested or auto-detected; otherwise training runs on CPU. The PyTorch trainer (`training/train.py`) remains in the repository as the numerical reference until the Rust trainer passes a recorded parity gate on a TINY smoke run (same shards, same tokenizer artifact, comparable loss curve); after that its role is reference-only. The training method is BYVA-owned and named **ne2410** (user-named 2026-11-28, replacing the working name "Kilat"; CLI flag `--method ne2410`): a compiled static step program (K1), fused kernels including tied-logit-free cross-entropy (K2), a two-option optimizer policy (below), and constant-FLOPs token-budget batching (K4); each component's speed/quality target is an acceptance bar measured against the recorded PyTorch baseline, never a claim. **Optimizer policy (two options, user decision 2026-11-28):** Option 1, AdamW (decoupled weight decay, fp32 master weights, global-norm gradient clipping) is the default optimizer and the parity baseline. Option 2, SignTrust, BYVA's own optimizer design (K3), selectable via `--optimizer signtrust`: one EMA momentum buffer per parameter (half of AdamW's optimizer state), update `w -= lr · sign(m) · c_l` with per-layer trust ratio `c_l = rms(w_l)/rms(m_l)` clamped to a fixed band (zero-norm convention: ratio 1), decoupled weight decay, fully deterministic. SignTrust may become the default only after its recorded gate passes: equal-or-better held-out loss vs AdamW at equal wall-clock; the clamp band is fixed in this decision's first revision after the first measured comparison. All training claims for the Rust path remain subject to D-0008 truthfulness rules. Full design, research notes (Lion arXiv:2302.06675; LARS/LAMB arXiv:1904.00962, trust-ratio clipping arXiv:2011.13584; small-batch caution arXiv:2509.01440), and milestones R0–R7: `docs/PROPOSAL_RUST_TRAINING.md`.
 - Rationale: single-toolchain reproducibility for a CPU-first product (D-0019); training/inference kernel sharing; deterministic control of RNG and reduction order. Sign-based optimizers halve optimizer state, and the per-layer trust ratio supplies the scale-awareness Adam gets from its second moment at per-layer instead of per-parameter cost; because sign-based methods lose their advantage at small batch sizes (arXiv:2509.01440), SignTrust ships behind a flag with AdamW as the measured default rather than replacing it.
 - Consequences: new crates extend D-0003's six-crate boundary (`byva-tensor`, `byva-autodiff`, `byva-data`, `byva-trainer`); a new Rust-native training checkpoint format `byva-train-rust-checkpoint-v1` is introduced (it does not read PyTorch checkpoints); parity against the Python trainer is a mandatory gate before the Rust path is used for any recorded pretraining run; GPU support stays provisional per D-0005 until hardware validation; SignTrust stays a non-default flag until its gate passes with a recorded comparison.
-- Revision 1 (2026-11-28, R5 measured data, `training/bench_ne2410.py`): the first measured comparison fixes the trust-ratio clamp band provisionally at **0.25-4.0** (unchanged from the provisional design value; the lr sweep 0.25x/0.5x/1x/2x of 1e-3 plus weight decay 5x/10x showed no interior optimum at TINY). Both K6 gates recorded as FAILs, honestly: **throughput 0.10x** vs the fresh PyTorch baseline (0.275 s/step; bar >= 2x) — portable safe Rust auto-vectorization measures ~42 G MAC/s aggregate vs PyTorch's AVX-512 MKL, so the bar is unreachable without explicit SIMD/intrinsics or a GPU backend (candidate R7 work), a revised gate definition, or a D-0008 documented exception; **SignTrust gate FAIL at TINY** (held-out 4.80-6.56 across the sweep vs AdamW 4.4478, eval curves worsening monotonically on the synthetic corpus, batch 8) — consistent with the small-batch caution (arXiv:2509.01440); SignTrust stays a non-default flag and its re-evaluation moves to a larger-batch/corpus setting instead of further TINY tuning. The CPU training-throughput budget lives here (not in D-0019); AdamW remains the only recorded training optimizer until SignTrust passes its gate in a setting where its design hypothesis applies. Full numbers: `docs/PERFORMANCE.md` (R5 section).
+- Revision 1 (2026-11-28, R5 measured data, `training/bench_ne2410.py`): the first measured comparison fixes the trust-ratio clamp band provisionally at **0.25-4.0** (unchanged from the provisional design value; the lr sweep 0.25x/0.5x/1x/2x of 1e-3 plus weight decay 5x/10x showed no interior optimum at TINY). Both K6 gates recorded as FAILs, honestly: **throughput 0.10x** vs the fresh PyTorch baseline (0.275 s/step; bar >= 2x), portable safe Rust auto-vectorization measures ~42 G MAC/s aggregate vs PyTorch's AVX-512 MKL, so the bar is unreachable without explicit SIMD/intrinsics or a GPU backend (candidate R7 work), a revised gate definition, or a D-0008 documented exception; **SignTrust gate FAIL at TINY** (held-out 4.80-6.56 across the sweep vs AdamW 4.4478, eval curves worsening monotonically on the synthetic corpus, batch 8), consistent with the small-batch caution (arXiv:2509.01440); SignTrust stays a non-default flag and its re-evaluation moves to a larger-batch/corpus setting instead of further TINY tuning. The CPU training-throughput budget lives here (not in D-0019); AdamW remains the only recorded training optimizer until SignTrust passes its gate in a setting where its design hypothesis applies. Full numbers: `docs/PERFORMANCE.md` (R5 section).
 - Revision 2 (2026-11-28, decision on the throughput-gate direction): the
   open option is decided by recorded evidence as **explicit SIMD/intrinsics
   for the trainer hot kernels** (option a; milestone R7), not a revised gate
   definition and not a D-0008 exception. Evidence: the Phase 7 runtime
-  harness (D-0026) measured the same class of change on the same machine —
+  harness (D-0026) measured the same class of change on the same machine,
   widening SIMD (AVX2+FMA, runtime-detected with a scalar fallback) took
   greedy decode from 181 tok/s (fp32 scalar) to 779 tok/s (4.3x), while the
   scalar int8 loop without widening measured ~1.4% slower than fp32; this
@@ -198,7 +198,7 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   run (unchanged from Revision 1). GPU work stays deferred (no validated
   hardware).
 
-## D-0023 — Phase 5 runtime: `byva-weights-v1` container, SplitMix64 parity fixture, scalar fp32 backend first
+## D-0023: Phase 5 runtime (`byva-weights-v1` container, SplitMix64 parity fixture, scalar fp32 backend first)
 
 - Status: Accepted
 - Date: 2026-11-28
@@ -209,7 +209,7 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   converter writes exactly this format. Numerical parity with the PyTorch
   training reference is pinned without committing a weight blob: both sides
   synthesize weights from a documented SplitMix64 generator (fixture seed
-  0x2026_1128_5EED_0001, scale 0.02) — `training/make_runtime_fixture.py`
+  0x2026_1128_5EED_0001, scale 0.02), `training/make_runtime_fixture.py`
   runs the reference forward pass and records the exact f32 logits (bit
   patterns, full 32,768-wide vector at the final prompt position) while
   `byva_runtime::lcg::fixture_weights` rebuilds the identical weights. The
@@ -224,11 +224,11 @@ Add dated entries for material decisions. Record superseded decisions rather tha
 - Consequences: Phase 4 conversion must emit `byva-weights-v1` in the
   canonical tensor order; any D-0013 architecture change must regenerate the
   fixture through the generator pair in the same commit; the fixture holds
-  reference logits only — no corpora or checkpoints (D-0007). Decode uses a
+  reference logits only, no corpora or checkpoints (D-0007). Decode uses a
   preallocated KV cache with no per-token allocation; context is bounded by
   `max_seq_len` learned positions (no sliding window at Phase 5).
 
-## D-0024 — Phase 4 converter: Rust-native zip+pickle subset parser, fp32-only weights, canonical-name validation
+## D-0024: Phase 4 converter (Rust-native zip+pickle subset parser, fp32-only weights, canonical-name validation)
 
 - Status: Accepted
 - Date: 2026-11-28
@@ -239,7 +239,7 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   `torch.save` emits for this payload, verified by disassembling real
   archives: stored-method zip entries prefixed with the archive stem (zip64
   extra/EOCD fields parsed when the 32-bit sentinels are present) and a
-  protocol-2 pickle interpreter for the observed opcode set — including
+  protocol-2 pickle interpreter for the observed opcode set, including
   `collections.OrderedDict` reduction, the model OrderedDict's `_metadata`
   state applied via `BUILD` (merged and ignored), and
   `torch._utils._rebuild_tensor_v2` tensors whose strided views are gathered
@@ -265,7 +265,7 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   are shared with the runtime via `canonical_tensor_layout`, so a D-0013
   architecture change updates both sides in one commit.
 
-## D-0025 — Phase 6 SFT: masked-loss chat template, built-in byva/BYV identity dataset, Rust-checkpoint convert path
+## D-0025: Phase 6 SFT (masked-loss chat template, built-in byva/BYV identity dataset, Rust-checkpoint convert path)
 
 - Status: Accepted
 - Date: 2026-11-28
@@ -305,7 +305,7 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   must not be edited to name any personal identity; full Phase 6 tool-behavior
   evaluations are tracked as open work.
 
-## D-0026 — Phase 7 runtime decode: weight-only int8 + widening SIMD backends; D-0019 throughput claim met
+## D-0026: Phase 7 runtime decode (weight-only int8 + widening SIMD backends); D-0019 throughput claim met
 
 - Status: Accepted
 - Date: 2026-11-28
@@ -327,7 +327,7 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   Phase 5 baseline (175 tok/s scalar fp32).
 - Rationale: greedy decode is memory-bandwidth bound (the tied lm_head
   streams 33.5 MB/token fp32); widening the 1-byte weights in vector
-  registers is what realizes the 4x bandwidth cut — the scalar int8 loop was
+  registers is what realizes the 4x bandwidth cut, the scalar int8 loop was
   measured ~1.4% slower than fp32 and is recorded as a negative intermediate
   result. Quality evidence: teacher-forced CE on the real Phase 6 SFT
   weights is 0.049713 (fp32) vs 0.049761 (int8), delta 0.000047 inside the
@@ -339,7 +339,7 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   fixture; cross-machine bit equality is not guaranteed between SIMD paths
   and the scalar fallback (last-ulp FMA differences), so quality gates
   compare with tolerances, not bit equality.
-## D-0027 — Phase 6 tool protocol: control-token tool sections, built-in tool-behavior dataset, CLI tool loop; full held-out gate not achieved at smoke scale
+## D-0027: Phase 6 tool protocol (control-token tool sections, built-in tool-behavior dataset, CLI tool loop); full held-out gate not achieved at smoke scale
 
 - Status: Accepted
 - Date: 2026-11-28
@@ -386,7 +386,7 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   d64 requires gradient clipping in the trainer first (with the Python
   parity mirror and fixture re-recording), recorded as the prerequisite;
   the smoke-scale PASS of the identity gate is unaffected.
-## D-0028 — Trainer gradient clipping: opt-in global L2-norm clip, parity-mirrored
+## D-0028: Trainer gradient clipping (opt-in global L2-norm clip, parity-mirrored)
 
 - Status: Accepted
 - Date: 2026-11-28
@@ -413,8 +413,8 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   Phase 6 full-gate retry at d64 uses `--clip-norm 1.0`.
 - Parity evidence (with clipping active on both sides, TINY d256/4L,
   4 steps, AdamW): max abs loss diff **1.090e-06** (gate 5e-3), max abs
-  final-weight diff **2.436e-05** (gate 1e-3) — PASS.
-## D-0029 — SFT packing root cause and fix: example-aligned windows with boundary-clean loss masking; base overfit and AdamW eps recorded as training findings
+  final-weight diff **2.436e-05** (gate 1e-3), PASS.
+## D-0029: SFT packing root cause and fix (example-aligned windows with boundary-clean loss masking); base overfit and AdamW eps recorded as training findings
 
 - Status: Accepted
 - Date: 2026-11-29
@@ -425,7 +425,7 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   the rendered stream cut examples mid-conversation: 29.9% of loss-1
   tokens (1661/5550, quantified by a tokenizer-mirroring simulation of the
   24-example add set) sat in windows without that example's `<|bos|>`, so
-  response tokens were supervised without their prompt context —
+  response tokens were supervised without their prompt context,
   contradictory targets that no configuration could fit. The gate that
   converged (identity, 0.0644) did so only because its responses are a
   constant template learnable without prompt context. `build_dataset` is
@@ -440,7 +440,7 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   position 0, so the inference alignment was almost never supervised.
   Pretraining packing (`byva_data::pack`) and its parity fixtures are
   untouched. Two supporting training findings are recorded with it: (1)
-  an overfit base checkpoint (4000-step d64 base) hurts SFT — SFT from a
+  an overfit base checkpoint (4000-step d64 base) hurts SFT, SFT from a
   100-step base (held-out 6.54) converges where the overfit base
   plateaued; bases for SFT must be underfit, not converged; (2) the AdamW
   epsilon is exposed as `--eps` (config default 1e-8, validated positive)
@@ -448,7 +448,7 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   stabilizes lr 1e-3 but the stable productive regime remains lr 3e-4
   (lr 1e-3 oscillates at held-out 2.5-3.2 even with eps and clipping).
 - Rationale: masking alone removed the contradictory targets but left the
-  position fragmentation — the first post-fix run crashed the loss below
+  position fragmentation, the first post-fix run crashed the loss below
   the old plateau (held-out 0.83 vs 1.63) yet still failed held-out
   generation (0/8, model never or wrongly emitted `<|call|>`); teacher
   forcing through the Python reference showed P(`<|call|>`) only 0.06 at
@@ -463,7 +463,7 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   curriculum (add-only, then add+multiply, then the built-in 66-example
   set) remains the gate procedure, and gate numbers are recorded in
   `docs/PHASE6_REPORT.md` (addendum 4).
-## D-0030 — Compact tool-call compatibility in executor and harness; the compact-form gate simplification is rejected at smoke scale
+## D-0030: Compact tool-call compatibility in executor and harness; the compact-form gate simplification is rejected at smoke scale
 
 - Status: Accepted
 - Date: 2026-11-29
@@ -498,7 +498,7 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   CLI unit tests and the harness; the result is recorded in
   `docs/PHASE6_REPORT.md` (addendum 5).
 
-## D-0031 — Defaults flip: faer GEMM backend, graph-arena, and LayerNorm AVX2 become the production defaults
+## D-0031: Defaults flip (faer GEMM backend, graph-arena, and LayerNorm AVX2 become the production defaults)
 
 - Status: Accepted (preregistered A/B PASSED, see the results amendment
   below: parity PASS, p50 ratio 0.798)
@@ -545,7 +545,7 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   ADOPTED; the flip stands. Result JSON: workdir
   `defaults_flip_ab_result.json` (protocol and per-pair numbers embedded).
 
-## D-0032 — CE nn-form tied-CE kernels become the default CE path
+## D-0032: CE nn-form tied-CE kernels become the default CE path
 
 - Status: Accepted (2 preregistered A/B windows PASS, see amendment below)
 - Date: 2026-12-07

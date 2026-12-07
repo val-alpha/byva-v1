@@ -1,4 +1,4 @@
-# Research: hybrid training step — PyTorch (MKL) + Rust AdamW
+# Research: hybrid training step, PyTorch (MKL) + Rust AdamW
 
 Exploratory reference material (2026-12-04). **Not wired into the BYVA
 trainer**; kept because the approach may become useful later.
@@ -52,14 +52,14 @@ python3 parity300.py   # ~17 min at 4 CPU cgroup quota
 ## Results (2026-12-04, Xeon 6985P-C sandbox, 4 CPU cgroup quota,
 torch 2.15.0+cpu = BLAS MKL, AVX-512, 4 threads both arms)
 
-### Speed — hybrid beats plain PyTorch 4/4 interleaved rounds
+### Speed: hybrid beats plain PyTorch 4/4 interleaved rounds
 
 | Run (2 rounds each) | pure torch p50 | hybrid p50 | gap |
 |---|---|---|---|
 | run 1 | 483.9 ms/step | 433.3 ms/step | **+10.5%** |
 | run 2 | 530.3 ms/step | 450.8 ms/step | **+15.0%** |
 
-### Correctness — parity holds
+### Correctness: parity holds
 
 - 3-step parity from identical init: max param diff **1.46e-04**
   (f32 rounding level; different accumulation order: torch `lerp_` vs fused
@@ -67,7 +67,7 @@ torch 2.15.0+cpu = BLAS MKL, AVX-512, 4 threads both arms)
 - 300-step parity (same deterministic batch every step, `parity300.log`):
   losses stay aligned; from step 125 onward identical to 6-8 significant
   digits (final loss 2.7e-5 on both arms). Max param diff grows to
-  **3.64e-03 (rel 6.6e-04) and saturates/plateaus from step 150** — no
+  **3.64e-03 (rel 6.6e-04) and saturates/plateaus from step 150**, no
   exponential divergence; both arms settle in the same basin.
 
 ### Component timings (measured separately)
@@ -76,7 +76,7 @@ torch 2.15.0+cpu = BLAS MKL, AVX-512, 4 threads both arms)
 - Rust AdamW via ctypes: ~25 ms/step (dominant tensor 16.5 ms + 52 small
   tensors dominated by ~50 us/tensor ctypes call overhead).
 - For reference: the BYVA native trainer (flat parameter buffer, in-process)
-  runs AdamW at ~7.6 ms/step — the flat layout avoids the per-tensor call
+  runs AdamW at ~7.6 ms/step, the flat layout avoids the per-tensor call
   overhead entirely.
 
 ## Honest caveats

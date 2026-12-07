@@ -1,7 +1,7 @@
-# byva-v1 v0.1.0 — first tagged release
+# byva-v1 v0.1.0: first tagged release
 
 From-scratch bilingual (Indonesian + English) small language model with a
-**100% Rust production stack** — tokenizer, trainer, inference runtime, and
+**100% Rust production stack**, tokenizer, trainer, inference runtime, and
 checkpoint tooling. Every number is a measured record (`docs/PERFORMANCE.md`);
 known failures are recorded as failures (D-0008).
 
@@ -28,7 +28,7 @@ known failures are recorded as failures (D-0008).
 ## Honest known limitations
 
 - CPU trainer throughput gate K6 **FAILS** (~0.37x PyTorch); per-kernel GEMM
-  is at oneDNN parity — the remaining gap is the non-fused tied-CE design
+  is at oneDNN parity, the remaining gap is the non-fused tied-CE design
   (documented; register-tile restructuring closed with data).
 - Tool-call behavior does not yet emerge at tested training scale
   (gate8 2/8 vacuous).

@@ -1,4 +1,4 @@
-"""GPU SFT for byva-v1 — mirrors crates/trainer/src/sft.rs semantics.
+"""GPU SFT for byva-v1, mirrors crates/trainer/src/sft.rs semantics.
 
 Rendering (sft.rs render_stream, no tool sections in the BYVA-owned set):
   <|bos|>(0) <|user|>(0) prompt(0) <|assistant|>(0) response(1) <|end|>(1)

@@ -58,7 +58,7 @@ limitation, not a completed Exa verification.
 
 | Dataset | Reason |
 |---|---|
-| [uonlp/CulturaX](https://huggingface.co/datasets/uonlp/CulturaX) | License field empty on the Hub (`cardData.license` is None, no license tag) as of 2026-11-27 — fails D-0011 rule 1 despite upstream mC4/OSCAR permissiveness. |
+| [uonlp/CulturaX](https://huggingface.co/datasets/uonlp/CulturaX) | License field empty on the Hub (`cardData.license` is None, no license tag) as of 2026-11-27; fails D-0011 rule 1 despite upstream mC4/OSCAR permissiveness. |
 | Any dataset outside the `id`/`en` scope | Language focus D-0016. |
 
 ## Non-admitted / unreviewed sources
@@ -88,7 +88,7 @@ conventions"; this section is that documentation, stated honestly.
   (D-0012) and the BPE trainer is deterministic (D-0017), most artifacts are
   *reproducible from sources + scripts*; the true single-copy risk is
   concentrated in (a) paid-GPU training checkpoints (Phase 3/8 runs on
-  Colab — weeks of compute to reproduce) and (b) any future gated-source
+  Colab, weeks of compute to reproduce) and (b) any future gated-source
   downloads (OSCAR-2301) that cannot be re-fetched without re-approval.
 - **Accepted practice for now**: before any large training run, checkpoints
   and manifests are downloaded from the run host and uploaded to Drive in the

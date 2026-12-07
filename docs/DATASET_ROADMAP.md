@@ -24,7 +24,7 @@ Chinchilla-style budget (~20 tokens/param) implies:
   training with grad accumulation; time is 1.5-3 s/step -> 7-13 h per 16k
   steps across sessions).
 
-## Stage A — corpus v2 for SMALL 42M (~0.5B tokens)
+## Stage A: corpus v2 for SMALL 42M (~0.5B tokens)
 
 Goal: bilingual corpus, ~60:40 id:en (D-0016), deduplicated, licensed,
 sharded v2.
@@ -57,7 +57,7 @@ purpose, en carries transferable capability data).
 ### D-0008 review checklist (must pass before a 42M run starts)
 
 1. License re-verified from the HF dataset API on fetch day (not from memory
-   or third-party summaries) — record dataset sha per source.
+   or third-party summaries), record dataset sha per source.
 2. Redistribution obligations recorded in docs/DATA.md before sharding.
 3. Dedupe pass (at minimum exact + near-dup by normalized hash) with stats
    recorded in shard manifests.
@@ -75,10 +75,10 @@ purpose, en carries transferable capability data).
 - Eval: fixed perplexity panel + the existing behavioral gates (identity,
   tools-v3 gate8) so runs are comparable.
 
-## Stage B — corpus v3 for 150M (~2-3B tokens)
+## Stage B: corpus v3 for 150M (~2-3B tokens)
 
 - Same sources, massively more parquet shards; add at least one more
-  id source (OSCAR id subset requires gated access — plan a HF token step)
+  id source (OSCAR id subset requires gated access, plan a HF token step)
   and one more en source (Dolma/C4 variant) to avoid over-relying on
   FineWeb-2.
 - Storage grows to ~60-100 GB parquet: Drive-only is tight; plan A is
@@ -86,7 +86,7 @@ purpose, en carries transferable capability data).
   Drive (no full raw copy); plan B is a one-time paid storage upgrade or a
   Kaggle dataset mirror.
 - New D-0013 architecture entry REQUIRED for 150M (d-model/layers/heads/ffn
-  not yet chosen) — its own decision record with a scaling test first.
+  not yet chosen), its own decision record with a scaling test first.
 - Training: Colab T4 feasible per run segment (grad accumulation, AMP,
   resume-capable checkpoints v2 per D-0024), but expect ~40-60 h total GPU
   across multiple sessions; budget before starting.
