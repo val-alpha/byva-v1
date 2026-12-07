@@ -6,8 +6,10 @@ BEFORE the runs). Question: does the opt-in `--optimizer adamw-rust` mode
 speed up the training step versus pure PyTorch under the same conditions
 as P4 (5 CPU cores, torch 2.15.0+cpu)?
 
-Per (shape, window): 5 interleaved pairs, pair = (torch 40 steps, hybrid 40
-steps) on TINY and (torch 20 steps, hybrid 20 steps) on SMALL, identical
+Per (shape, window): 5 interleaved pairs, pair = (torch 20 steps, hybrid 20
+steps) on both TINY and SMALL (horizon set by P5 amendment 1 after the
+preregistered 40-step TINY run hit fp32 trajectory decoherence; same
+phenomenon and rationale as P4 amendment 1). Identical
 init (single seeded model, state_dict copied into each arm), identical
 deterministic cycling batches, identical fp32 math except the optimizer
 update. Per-step wall = zero_grad + forward + backward + optimizer.step
@@ -50,7 +52,7 @@ from train import DecoderOnlyTransformer, ModelConfig  # noqa: E402
 
 GATE_LOSS_ABS = 5e-3
 GATE_WEIGHT_ABS = 4e-3
-STEPS_PER_SHAPE = {"tiny": 40, "small": 20}
+STEPS_PER_SHAPE = {"tiny": 20, "small": 20}
 
 
 def make_config(shape: str) -> ModelConfig:

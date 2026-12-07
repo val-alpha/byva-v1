@@ -1,0 +1,12 @@
+=== START shape=tiny window=1 11:30:06 ===
+/home/appuser/.local/lib/python3.12/site-packages/torch/_subclasses/functional_tensor.py:377: UserWarning: Failed to initialize NumPy: No module named 'numpy' (Triggered internally at /__w/pytorch/pytorch/torch/csrc/utils/tensor_numpy.cpp:82.)
+  cpu = _conversion_method_template(device=torch.device("cpu"))
+Traceback (most recent call last):
+  File "/workspace/github__val-alpha__byva-v1/training/bench_hybrid_ab.py", line 206, in <module>
+    raise SystemExit(main())
+                     ^^^^^^
+  File "/workspace/github__val-alpha__byva-v1/training/bench_hybrid_ab.py", line 154, in main
+    raise RuntimeError(
+RuntimeError: parity FAIL: max abs loss diff 2.437e-01 > 5.0e-03
+=== END shape=tiny window=1 rc=1 11:30:33 ===
+ABORT: parity or run failure at shape=tiny window=1

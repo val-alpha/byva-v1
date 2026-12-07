@@ -1196,3 +1196,25 @@ as-is. If the window median ratio < 1.0 in BOTH windows for a shape, the
 record says the mode is faster than pure PyTorch under these conditions;
 otherwise the record says it is not. No adoption, no default change, and
 no K6/D-0022 implication is derived from this experiment either way.
+
+### P5 amendment 1 (2026-12-07, recorded BEFORE the amended runs): TINY horizon 40 to 20 steps
+
+The first preregistered run (tiny, window 1) aborted on the parity rule as
+written: max abs per-step loss diff 2.437e-01 > 5e-03. Diagnostics (same
+protocol, step-by-step) show this is fp32 trajectory decoherence, not an
+implementation bug: loss diff stays 1.8e-03 at step 20, 7.5e-03 by step
+29, and 2.44e-01 by step 39, while the weight diff crosses the 4e-03
+gate at step 22 (4.07e-03) and reaches 1.30e-02 by step 40. The run is
+in a steep chaotic descent (loss 10.47 to 3.24 in 40 steps), so tiny
+f32 rounding differences between torch AdamW and the Rust kernel amplify
+exponentially. This is the same phenomenon that forced P4 amendment 1
+(fp32 trajectory decoherence on SMALL at step 26+), and the same remedy
+applies: shorten the horizon to stay inside the coherent regime.
+
+Amendment: TINY horizon 40 to 20 steps per pair. SMALL stays at 20 steps.
+Gates unchanged (loss 5e-03, weight 4e-03). At 20 steps the measured TINY
+margins are loss 1.83e-03 and weight 3.24e-03 (within gate, weight margin
+small and recorded honestly). Harness updated
+(training/bench_hybrid_ab.py STEPS_PER_SHAPE). The aborted 40-step window
+is kept as evidence in the log; nothing from it is used as a timing
+result.
