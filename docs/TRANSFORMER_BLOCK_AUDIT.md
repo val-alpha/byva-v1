@@ -1149,3 +1149,109 @@ feature, D-0031/D-0032 default state pinned explicitly. Result JSONs:
   the same thread budget; no claim is made here about which specific
   kernel dominates the gap. This measurement records the head-to-head
   fact at equal protocol, not a kernel-level attribution.
+
+## P5 hybrid optimizer mode A/B - EXPERIMENTAL preregistration (2026-12-07, recorded BEFORE the runs)
+
+Status: EXPERIMENT ONLY, by owner instruction. NOT an adoption, NOT a
+replacement for D-0022, NO decision record, and the default optimizer
+stays torch AdamW. The purpose is to validate, under the same conditions
+as P4, the earlier hybrid research result (training/research/hybrid_adamw,
+2026-12-04: hybrid beat plain PyTorch +10.5%/+15.0% at a 4-CPU cgroup) so
+the owner can decide later whether to use it for real training runs.
+
+Implementation under test (opt-in only):
+
+- `training/train.py --optimizer adamw-rust`: torch keeps GEMMs, autograd,
+  and cross-entropy; a standalone Rust cdylib
+  (`training/rust_ops/adamw_rust.rs`, built on demand) performs the AdamW
+  update in place on CPU tensor memory via ctypes (zero copy). Update math
+  matches torch.optim.AdamW. CPU fp32 only; fp16/cuda rejected.
+- Default `--optimizer adamw` (torch AdamW) is unchanged in behavior.
+- Checkpoint format unchanged (v2); the Rust optimizer stores/loads a
+  torch AdamW-compatible state_dict, so save/resume keeps working.
+
+Protocol (same measurement discipline as P4):
+
+- Arms: `pytorch` (torch.optim.AdamW) vs `hybrid` (RustAdamW), same
+  `DecoderOnlyTransformer`, identical init (single seeded state_dict copied
+  into each arm), identical deterministic cycling batches (1024 token
+  budget, seq 128, batch 8), fp32 both arms, torch 2.15.0+cpu 5 threads.
+- Shapes: TINY (d256/4L/8H/ffn1024) at 40 steps/pair; SMALL (d512/8L/8H/
+  ffn2048) at 20 steps/pair (cross-implementation fp32 horizon limit,
+  same rationale as P4 amendment 1).
+- 5 interleaved pairs x 2 windows per shape; per-step wall = zero_grad +
+  forward + backward + optimizer.step (batch prep excluded, first 2 steps
+  dropped as warmup), the P4 metric.
+- Parity per pair: max abs per-step loss diff <= 5e-3 AND final max abs
+  weight diff <= 4e-3. The 4e-3 weight gate is justified by the recorded
+  hybrid parity plateau (3.64e-03 abs at 300 steps, saturated; horizons
+  here are 20-40 steps). Parity FAIL aborts the measurement.
+- Metric: per-pair ratio p50(hybrid)/p50(torch); window statistic = median
+  of the 5 pair ratios.
+- Harness: `training/bench_hybrid_ab.py`; result JSONs under
+  `training/research/hybrid_mode/work_*/`.
+
+Disposition rule (fixed before the runs): the experiment is reported
+as-is. If the window median ratio < 1.0 in BOTH windows for a shape, the
+record says the mode is faster than pure PyTorch under these conditions;
+otherwise the record says it is not. No adoption, no default change, and
+no K6/D-0022 implication is derived from this experiment either way.
+
+### P5 amendment 1 (2026-12-07, recorded BEFORE the amended runs): TINY horizon 40 to 20 steps
+
+The first preregistered run (tiny, window 1) aborted on the parity rule as
+written: max abs per-step loss diff 2.437e-01 > 5e-03. Diagnostics (same
+protocol, step-by-step) show this is fp32 trajectory decoherence, not an
+implementation bug: loss diff stays 1.8e-03 at step 20, 7.5e-03 by step
+29, and 2.44e-01 by step 39, while the weight diff crosses the 4e-03
+gate at step 22 (4.07e-03) and reaches 1.30e-02 by step 40. The run is
+in a steep chaotic descent (loss 10.47 to 3.24 in 40 steps), so tiny
+f32 rounding differences between torch AdamW and the Rust kernel amplify
+exponentially. This is the same phenomenon that forced P4 amendment 1
+(fp32 trajectory decoherence on SMALL at step 26+), and the same remedy
+applies: shorten the horizon to stay inside the coherent regime.
+
+Amendment: TINY horizon 40 to 20 steps per pair. SMALL stays at 20 steps.
+Gates unchanged (loss 5e-03, weight 4e-03). At 20 steps the measured TINY
+margins are loss 1.83e-03 and weight 3.24e-03 (within gate, weight margin
+small and recorded honestly). Harness updated
+(training/bench_hybrid_ab.py STEPS_PER_SHAPE). The aborted 40-step window
+is kept as evidence in the log; nothing from it is used as a timing
+result.
+
+### P5 results (2026-12-07, EXPERIMENT ONLY, after amendment 1)
+
+All 4 windows completed after amendment 1; every pair passed both parity
+gates. Result JSONs: training/research/hybrid_mode/work_*/hybrid_*.json.
+Per-step wall (zero_grad + forward + backward + optimizer.step, first 2
+of 20 steps dropped), 5 interleaved pairs per window, median of pair
+ratios p50(hybrid)/p50(torch):
+
+- TINY (d256/4L/8H/ffn1024), 20 steps/pair: window 1 median ratio 0.927,
+  window 2 median ratio 0.863. Pair-level parity maxima across windows:
+  loss diff 3.97e-03 (gate 5e-03), weight diff 2.85e-03 (gate 4e-03).
+- SMALL (d512/8L/8H/ffn2048), 20 steps/pair: window 1 median ratio 0.901,
+  window 2 median ratio 0.924. Pair-level parity maxima across windows:
+  loss diff 1.91e-05, weight diff 7.17e-05 (both far inside gates).
+
+Environment: torch 2.15.0+cpu, 5 torch threads, 5-core cgroup, fp32,
+identical init and deterministic cycling batches in both arms
+(token budget 1024, seq 128, batch 8, lr 1e-3, wd 0.01, betas 0.9/0.999).
+
+Disposition (per the rule fixed before the runs): the window median
+ratio is < 1.0 in BOTH windows for BOTH shapes, so the record says the
+opt-in hybrid mode (Rust AdamW update on CPU tensor memory, torch GEMMs
+and autograd) is faster than pure PyTorch under these conditions, by
+roughly 8 to 14 percent at the window median. Honest caveats: 20-step
+horizon after the decoherence abort, TINY weight-diff margin is 71
+percent of the gate, pair-level ratios on TINY range 0.828 to 1.048
+(one pair above 1.0), and the absolute step times here are faster than
+the P4 pure-Rust trainer baseline (TINY ~255 to 291 ms vs 567 ms; SMALL
+~649 to 726 ms vs 1.8 s) while matching the P4 PyTorch arm scale
+(~290 ms TINY, ~760 ms SMALL).
+
+Status and limits (unchanged from the preregistration): this is an
+EXPERIMENT ONLY result by owner instruction. No adoption, no default
+change, no decision record, no K6/D-0022 implication. The default
+optimizer remains torch AdamW; the hybrid path exists only as
+--optimizer adamw-rust (CPU fp32 only).

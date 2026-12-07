@@ -243,6 +243,7 @@ def save_checkpoint(
 def load_checkpoint(
     path: Path,
     device: torch.device | None = None,
+    optimizer_kind: str = "adamw",
 ) -> tuple[DecoderOnlyTransformer, torch.optim.Optimizer, TrainState, torch.amp.GradScaler | None]:
     payload = torch.load(path, map_location=device or "cpu", weights_only=False)
     fmt = payload.get("format")
@@ -253,7 +254,12 @@ def load_checkpoint(
     config = ModelConfig(**payload["config"])
     model = DecoderOnlyTransformer(config)
     model.load_state_dict(payload["model"])
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    if optimizer_kind == "adamw-rust":
+        from rust_adamw import RustAdamW
+
+        optimizer: torch.optim.Optimizer = RustAdamW(model.parameters(), lr=1e-3)
+    else:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
     optimizer.load_state_dict(payload["optimizer"])
     # torch.load(map_location=device) maps EVERY tensor to the device,
     # including the RNG states, and torch.set_rng_state only accepts CPU
@@ -310,6 +316,7 @@ def train(
     device: torch.device | None = None,
     use_fp16: bool = False,
     grad_accum: int = 1,
+    optimizer_kind: str = "adamw",
 ) -> tuple[DecoderOnlyTransformer, TrainState]:
     """Runs the training loop; resumable when `checkpoint_path` is provided."""
     config.validate()
@@ -320,11 +327,22 @@ def train(
         raise ValueError("--fp16 requires a CUDA device")
     torch.manual_seed(generator_seed)
     model = DecoderOnlyTransformer(config).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+    if optimizer_kind == "adamw-rust":
+        if device.type != "cpu":
+            raise ValueError("--optimizer adamw-rust supports CPU tensors only")
+        if use_fp16:
+            raise ValueError("--optimizer adamw-rust does not support fp16")
+        from rust_adamw import RustAdamW
+
+        optimizer: torch.optim.Optimizer = RustAdamW(model.parameters(), lr=lr)
+    else:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
     scaler = torch.amp.GradScaler(enabled=use_fp16)
     state = TrainState(step=0, loss_history=[])
     if resume and checkpoint_path is not None and Path(checkpoint_path).exists():
-        model, optimizer, state, scaler = load_checkpoint(checkpoint_path, device)
+        model, optimizer, state, scaler = load_checkpoint(
+            checkpoint_path, device, optimizer_kind=optimizer_kind
+        )
         # load_checkpoint builds the model on CPU (load_state_dict copies into
         # existing CPU parameters and never moves the device), so a resumed
         # run must move the model AND the optimizer state to the target device
@@ -523,6 +541,16 @@ def main() -> int:
         action="store_true",
         help="CUDA autocast fp16 with GradScaler (requires --device cuda)",
     )
+    parser.add_argument(
+        "--optimizer",
+        choices=("adamw", "adamw-rust"),
+        default="adamw",
+        help=(
+            "optimizer backend; adamw-rust is an EXPERIMENTAL hybrid mode that "
+            "runs the AdamW update in a standalone Rust kernel on CPU tensor "
+            "memory (default stays torch AdamW)"
+        ),
+    )
     parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument(
@@ -589,6 +617,7 @@ def main() -> int:
         device=device,
         use_fp16=args.fp16,
         grad_accum=args.grad_accum,
+        optimizer_kind=args.optimizer,
     )
     first, last = state.loss_history[0], state.loss_history[-1]
     print(f"loss {first:.4f} -> {last:.4f} over {state.step} steps")
