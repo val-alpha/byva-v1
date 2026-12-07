@@ -4725,16 +4725,14 @@ mod probs_arena_tests {
     }
 
     /// The hook lock only exists with the `faer-gemm` feature; the arena
-    /// itself is feature-independent, so the guard is conditional.
+    /// itself is feature-independent, so the call sites (and this guard)
+    /// are feature-gated too.
     #[cfg(feature = "faer-gemm")]
     fn lock_hooks() -> std::sync::MutexGuard<'static, ()> {
         crate::TEST_HOOK_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-
-    #[cfg(not(feature = "faer-gemm"))]
-    fn lock_hooks() {}
 
     /// Local copies of the CE fixture/driver: `ce_nnform_tests` (the shared
     /// helpers' home) is gated behind the `faer-gemm` feature, while the
@@ -4787,6 +4785,7 @@ mod probs_arena_tests {
     #[test]
     fn probs_pool_take_recycle_and_cap() {
         let _t = lock_all();
+        #[cfg(feature = "faer-gemm")]
         let _h = lock_hooks();
         drain_pool();
         let len = PROBS_POOL_MIN_CELLS;
@@ -4866,6 +4865,7 @@ mod probs_arena_tests {
     #[test]
     fn probs_arena_flag_bit_identical_across_thread_counts() {
         let _t = lock_all();
+        #[cfg(feature = "faer-gemm")]
         let _h = lock_hooks();
         let (n, d, vocab) = (192usize, 64usize, 4096usize);
         let (hidden, table, targets) = fixture(n, d, vocab);
@@ -4899,6 +4899,7 @@ mod probs_arena_tests {
     #[test]
     fn probs_arena_recycled_garbage_buffer_bit_identical() {
         let _t = lock_all();
+        #[cfg(feature = "faer-gemm")]
         let _h = lock_hooks();
         let (n, d, vocab) = (192usize, 64usize, 4096usize);
         let (hidden, table, targets) = fixture(n, d, vocab);
