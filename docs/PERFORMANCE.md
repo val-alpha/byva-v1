@@ -1076,3 +1076,26 @@ explicitly; `bench_gemm_backend_ab.py`'s control arm now pins
 `BYVA_TRAIN_GEMM_BACKEND=0` (its historical no-env control would otherwise
 measure the new default). Harnesses that pinned arms explicitly
 (`bench_tb45_ab.py`, `bench_softmax_ilp4_ab.py`) are unaffected.
+
+## TB7 re-attribution of the default state - identification only (2026-12-07)
+
+REA micro-bench re-attribution of the post-D-0031/D-0032 defaults
+(2 runs x 2 windows, instrument self-checked; full table, bandwidth
+analysis, and preregistration in
+`TRANSFORMER_BLOCK_AUDIT.md` section "TB7 chain re-attribution and
+preregistration"):
+
+- CE chain ~206-237 ms full-path (~40% of the ~528.5 ms step); largest
+  sub-item gtable nn-form GEMM ~60-104 ms bimodal at ~2.3 GB/s effective.
+- Per-layer x4 dense GEMMs ~107 ms total (fwd ~27 + bwd ~80); LN ~10;
+  attn softmax ~2.5; gelu <=7; embed+AdamW ~9.
+- Residual graph-glue bucket ~175-204 ms (~35%) - second-largest target,
+  stable across every window.
+- Dispositions (measured, D-0008): fusion softmax->wgrad NO-GO
+  (<= 128 MB / 11.1-16.9 GB/s = 7.6-11.5 ms = 1.4-2.2% of step, order of
+  magnitude below the 10% gate; explains the Path F1 NON-WIN precedent);
+  TB7 cache-blocked softmax standalone NO-GO (ceiling 1.9-4.2%; sweep
+  already at 8.5 GB/s vs 11.1-16.9 GB/s memcpy oracle).
+- Preregistered for next session: P1 CE-chain bundle (probs arena reuse
+  `BYVA_TRAIN_CE_PROBS_ARENA` + gtable kernel study) and P2 residual
+  bundle; both under the standing 10% + parity gate.
