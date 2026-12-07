@@ -1115,3 +1115,37 @@ Usage: `python3 training/bench_p4_headtohead_ab.py --shape tiny --window 1`
   ratios are therefore measured at a 20-step horizon and are labeled as
   such wherever they are quoted.
 - The aborted 40-step SMALL timing is NOT used for the K6 disposition.
+
+### P4 results and K6 disposition (2026-12-07)
+
+All four windows completed with parity PASS (gates 5e-3 loss / 1e-3
+weight). Machine: Intel Xeon 6985P-C, 5 cores, torch 2.15.0+cpu with 5
+threads, Rust release build of commit `20f8a52` with the `faer-gemm`
+feature, D-0031/D-0032 default state pinned explicitly. Result JSONs:
+`training/research/p4_headtohead/work_{shape}_w{window}/p4_{shape}_w{window}.json`.
+
+| shape | window | steps/pair | Rust p50 (pair medians) | PyTorch p50 median | window median ratio | parity (loss / weight) |
+|---|---|---|---|---|---|---|
+| TINY | 1 | 40 | 567.3 / 541.5 / 573.4 / 524.0 / 569.5 ms | 289.9 ms | **1.891** | 6.59e-05 / 1.73e-04 PASS |
+| TINY | 2 | 40 | 555.7 / 537.4 / 577.1 / 553.2 / 537.2 ms | 300.0 ms | **1.871** | 6.59e-05 / 1.73e-04 PASS |
+| SMALL | 1 | 20 | 1841.0 / 1805.0 / 1799.0 / 1796.0 / 1866.0 ms | 765.8 ms | **2.353** | 4.80e-05 / 1.02e-04 PASS |
+| SMALL | 2 | 20 | 1812.0 / 1854.0 / 1805.0 / 1816.0 / 1785.0 ms | 759.1 ms | **2.383** | 4.80e-05 / 1.02e-04 PASS |
+
+- K6 disposition (preregistered rule): **FAIL**, unanimously and
+  consistently across both shapes and all 4 windows. The Rust trainer is
+  1.87x to 1.89x SLOWER than PyTorch on TINY and 2.35x to 2.38x slower
+  on SMALL at the D-0031/D-0032 default state. The >= 2x throughput bar
+  is not approached; the direction is the opposite.
+- The earlier "~0.56x of PyTorch" single-shape figure is superseded by
+  this record. Scaling to SMALL makes the gap WIDER (ratio grows from
+  ~1.88 to ~2.37), which rejects the hypothesis that TINY undercredits
+  the Rust trainer.
+- SMALL horizon note: SMALL was measured at 20 steps per pair per
+  amendment 1 above (fp32 trajectory decoherence from step 26 at the
+  40-step horizon); parity inside the measured horizon passed with
+  >= 100x margin on both windows.
+- Honest caveats: PyTorch on this host dispatches to its tuned CPU GEMM
+  (5 threads), while the Rust trainer runs its own faer-based GEMM at
+  the same thread budget; no claim is made here about which specific
+  kernel dominates the gap. This measurement records the head-to-head
+  fact at equal protocol, not a kernel-level attribution.

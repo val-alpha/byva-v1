@@ -1,0 +1,86 @@
+{
+  "preregistration": "docs/TRANSFORMER_BLOCK_AUDIT.md P4 section (2026-12-07)",
+  "shape": "small",
+  "window": 1,
+  "num_pairs": 5,
+  "steps_per_pair": 20,
+  "token_budget": 1024,
+  "seq_len": 128,
+  "torch_version": "2.15.0+cpu",
+  "torch_threads": 5,
+  "cpu": "x86_64",
+  "pinned_env": {
+    "BYVA_TRAIN_GEMM_BACKEND": "faer",
+    "BYVA_TRAIN_GRAPH_ARENA": "1",
+    "BYVA_TRAIN_LN_AVX2": "1",
+    "BYVA_TRAIN_CE_NN_FORM": "1",
+    "BYVA_TRAIN_RESHAPE_SINGLE_COPY": "0",
+    "BYVA_TRAIN_CE_PROBS_ARENA": "0",
+    "BYVA_TRAIN_GTABLE_ROW_MAJOR": "0",
+    "BYVA_TRAIN_SOFTMAX_ILP4": "0",
+    "BYVA_TRAIN_FUSED_CE": "0",
+    "BYVA_TRAIN_BF16_PROBS": "0"
+  },
+  "unset_env": [
+    "BYVA_TRAIN_FMA",
+    "BYVA_TRAIN_AVX512",
+    "BYVA_TRAIN_SIMD",
+    "BYVA_TRAIN_THREADS"
+  ],
+  "pairs": [
+    {
+      "pair": 1,
+      "rust_p50_ms": 1841.0,
+      "py_p50_ms": 782.3357440001928,
+      "ratio": 2.353209621468537,
+      "loss_diff": 4.8035430908477394e-05,
+      "weight_diff": 0.00010232627391815186,
+      "rust_final_loss": 3.8925,
+      "py_final_loss": 3.8925297260284424
+    },
+    {
+      "pair": 2,
+      "rust_p50_ms": 1805.0,
+      "py_p50_ms": 768.5806119998233,
+      "ratio": 2.3484849498134555,
+      "loss_diff": 4.8035430908477394e-05,
+      "weight_diff": 0.00010232627391815186,
+      "rust_final_loss": 3.8925,
+      "py_final_loss": 3.8925297260284424
+    },
+    {
+      "pair": 3,
+      "rust_p50_ms": 1799.0,
+      "py_p50_ms": 721.053516000211,
+      "ratio": 2.494960443406913,
+      "loss_diff": 4.8035430908477394e-05,
+      "weight_diff": 0.00010232627391815186,
+      "rust_final_loss": 3.8925,
+      "py_final_loss": 3.8925297260284424
+    },
+    {
+      "pair": 4,
+      "rust_p50_ms": 1796.0,
+      "py_p50_ms": 763.6472839994894,
+      "ratio": 2.3518711290292504,
+      "loss_diff": 4.8035430908477394e-05,
+      "weight_diff": 0.00010232627391815186,
+      "rust_final_loss": 3.8925,
+      "py_final_loss": 3.8925297260284424
+    },
+    {
+      "pair": 5,
+      "rust_p50_ms": 1866.0,
+      "py_p50_ms": 765.7923309998296,
+      "ratio": 2.4366919391367152,
+      "loss_diff": 4.8035430908477394e-05,
+      "weight_diff": 0.00010232627391815186,
+      "rust_final_loss": 3.8925,
+      "py_final_loss": 3.8925297260284424
+    }
+  ],
+  "window_median_ratio": 2.353209621468537,
+  "aggregate_rust_p50_ms": 1805.0,
+  "max_loss_diff": 4.8035430908477394e-05,
+  "max_weight_diff": 0.00010232627391815186
+}
