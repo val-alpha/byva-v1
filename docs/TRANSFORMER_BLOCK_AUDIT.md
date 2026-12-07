@@ -1323,3 +1323,54 @@ record says the batched update path is faster than the P5 hybrid mode
 under these conditions; otherwise the record says it is not. No
 adoption, no default change, no K6/D-0022 implication, and no P5 result
 is revised by this experiment either way.
+
+### P6 results (2026-12-07, EXPERIMENT ONLY)
+
+All 4 windows completed; every pair passed both parity gates, and at a
+strength not seen in P5: max abs per-step loss diff and final max abs
+weight diff are exactly 0.0 in ALL 20 pairs (both arms share the same
+Rust math, so the trajectories are bit-identical end-to-end, not just
+gate-close). Result JSONs:
+training/research/hybrid_batch/work_*/hybrid_batch_*.json; console log:
+training/research/hybrid_batch/run_console_4windows.log.
+
+Per-step wall (zero_grad + forward + backward + optimizer.step, first 2
+of 20 steps dropped), 5 interleaved pairs per window, median of pair
+ratios p50(hybrid-batch)/p50(hybrid):
+
+- TINY (d256/4L/8H/ffn1024), 20 steps/pair: window 1 median ratio 1.003
+  (batched NOT faster), window 2 median ratio 0.974. Pair-level ratios
+  range 0.902 to 1.056.
+- SMALL (d512/8L/8H/ffn2048), 20 steps/pair: window 1 median ratio 0.983,
+  window 2 median ratio 0.965. Pair-level ratios range 0.911 to 1.040.
+
+Disposition (per the rule fixed before the runs): for TINY the window
+median ratio is NOT < 1.0 in both windows (window 1 is 1.003), so the
+record says the batched path is not faster than the P5 per-tensor mode
+at TINY under these conditions. For SMALL the window median ratio is <
+1.0 in BOTH windows (0.983, 0.965), so the record says the batched path
+is faster than the P5 per-tensor mode at SMALL, by roughly 2 to 4
+percent at the window median.
+
+Honest reconciliation with the kernel-level diagnostic (10.71 ms per-
+tensor vs 2.61 ms batched at the TINY config): the ~8 ms component-level
+saving did NOT translate end-to-end at TINY. In the real training loop
+the optimizer step is only one part of the per-step wall, the Python
+side of the batched path must build four pointer arrays per step, and
+per-call ctypes overhead at this scale is small relative to forward and
+backward noise; the measured TINY medians sit inside that noise band
+(pair ratios spread 0.90 to 1.06 on windows of 5 pairs). At SMALL the
+same fixed saving is a larger relative share and the effect is visible
+but modest. The diagnostic remains valid for what it measured (the
+kernel call sequence in isolation); the end-to-end outcome is what this
+preregistered experiment measured, and it is mixed.
+
+Status and limits (unchanged from the preregistration): EXPERIMENT ONLY
+by owner instruction. No adoption, no default change, no decision
+record, no K6/D-0022 implication, and the P5 results are unchanged. The
+default optimizer remains torch AdamW; opt-in paths are --optimizer
+adamw-rust (P5, per-tensor) and --optimizer adamw-rust-batch (P6,
+batched), both CPU fp32 only. Practical note recorded as-is: for the
+planned CPU training runs the P5 per-tensor mode remains the reference
+hybrid mode; the batched mode is a SMALL-shape variant with a measured
+2 to 4 percent edge there and no measurable edge at TINY.

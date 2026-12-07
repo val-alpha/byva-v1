@@ -1,0 +1,32 @@
+=== tiny window 1 ===
+[tiny w1 pair 1] hybrid p50 268.3 ms vs hybrid-batch p50 283.0 ms ratio 1.055 (loss diff 0.00e+00, weight diff 0.00e+00)
+[tiny w1 pair 2] hybrid p50 260.7 ms vs hybrid-batch p50 261.4 ms ratio 1.003 (loss diff 0.00e+00, weight diff 0.00e+00)
+[tiny w1 pair 3] hybrid p50 268.4 ms vs hybrid-batch p50 280.5 ms ratio 1.045 (loss diff 0.00e+00, weight diff 0.00e+00)
+[tiny w1 pair 4] hybrid p50 275.3 ms vs hybrid-batch p50 271.2 ms ratio 0.985 (loss diff 0.00e+00, weight diff 0.00e+00)
+[tiny w1 pair 5] hybrid p50 263.5 ms vs hybrid-batch p50 263.0 ms ratio 0.998 (loss diff 0.00e+00, weight diff 0.00e+00)
+
+window median ratio: 1.003 -> /workspace/github__val-alpha__byva-v1/training/research/hybrid_batch/work_tiny_w1/hybrid_batch_tiny_w1.json
+=== tiny window 2 ===
+[tiny w2 pair 1] hybrid p50 268.0 ms vs hybrid-batch p50 267.9 ms ratio 1.000 (loss diff 0.00e+00, weight diff 0.00e+00)
+[tiny w2 pair 2] hybrid p50 250.8 ms vs hybrid-batch p50 264.9 ms ratio 1.056 (loss diff 0.00e+00, weight diff 0.00e+00)
+[tiny w2 pair 3] hybrid p50 284.9 ms vs hybrid-batch p50 256.9 ms ratio 0.902 (loss diff 0.00e+00, weight diff 0.00e+00)
+[tiny w2 pair 4] hybrid p50 295.3 ms vs hybrid-batch p50 280.1 ms ratio 0.949 (loss diff 0.00e+00, weight diff 0.00e+00)
+[tiny w2 pair 5] hybrid p50 264.5 ms vs hybrid-batch p50 257.6 ms ratio 0.974 (loss diff 0.00e+00, weight diff 0.00e+00)
+
+window median ratio: 0.974 -> /workspace/github__val-alpha__byva-v1/training/research/hybrid_batch/work_tiny_w2/hybrid_batch_tiny_w2.json
+=== small window 1 ===
+[small w1 pair 1] hybrid p50 689.7 ms vs hybrid-batch p50 684.3 ms ratio 0.992 (loss diff 0.00e+00, weight diff 0.00e+00)
+[small w1 pair 2] hybrid p50 708.7 ms vs hybrid-batch p50 703.0 ms ratio 0.992 (loss diff 0.00e+00, weight diff 0.00e+00)
+[small w1 pair 3] hybrid p50 725.0 ms vs hybrid-batch p50 660.4 ms ratio 0.911 (loss diff 0.00e+00, weight diff 0.00e+00)
+[small w1 pair 4] hybrid p50 695.9 ms vs hybrid-batch p50 683.9 ms ratio 0.983 (loss diff 0.00e+00, weight diff 0.00e+00)
+[small w1 pair 5] hybrid p50 709.2 ms vs hybrid-batch p50 674.6 ms ratio 0.951 (loss diff 0.00e+00, weight diff 0.00e+00)
+
+window median ratio: 0.983 -> /workspace/github__val-alpha__byva-v1/training/research/hybrid_batch/work_small_w1/hybrid_batch_small_w1.json
+=== small window 2 ===
+[small w2 pair 1] hybrid p50 710.3 ms vs hybrid-batch p50 672.8 ms ratio 0.947 (loss diff 0.00e+00, weight diff 0.00e+00)
+[small w2 pair 2] hybrid p50 730.3 ms vs hybrid-batch p50 705.1 ms ratio 0.965 (loss diff 0.00e+00, weight diff 0.00e+00)
+[small w2 pair 3] hybrid p50 707.7 ms vs hybrid-batch p50 677.7 ms ratio 0.958 (loss diff 0.00e+00, weight diff 0.00e+00)
+[small w2 pair 4] hybrid p50 705.5 ms vs hybrid-batch p50 694.0 ms ratio 0.984 (loss diff 0.00e+00, weight diff 0.00e+00)
+[small w2 pair 5] hybrid p50 678.4 ms vs hybrid-batch p50 705.5 ms ratio 1.040 (loss diff 0.00e+00, weight diff 0.00e+00)
+
+window median ratio: 0.965 -> /workspace/github__val-alpha__byva-v1/training/research/hybrid_batch/work_small_w2/hybrid_batch_small_w2.json

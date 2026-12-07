@@ -1,0 +1,68 @@
+{
+  "experiment": "P6 batched Rust AdamW update A/B (EXPERIMENTAL, not an adoption)",
+  "preregistration": "docs/TRANSFORMER_BLOCK_AUDIT.md P6 section (2026-12-07)",
+  "shape": "small",
+  "window": 2,
+  "num_pairs": 5,
+  "steps_per_pair": 20,
+  "seq_len": 128,
+  "token_budget": 1024,
+  "torch_version": "2.15.0+cpu",
+  "torch_threads": 5,
+  "cpu": "x86_64",
+  "pairs": [
+    {
+      "pair": 1,
+      "hybrid_p50_ms": 710.2656479983125,
+      "hybrid_batch_p50_ms": 672.8132319985889,
+      "ratio": 0.9472698474081171,
+      "loss_diff": 0.0,
+      "weight_diff": 0.0,
+      "hybrid_final_loss": 4.302584648132324,
+      "hybrid_batch_final_loss": 4.302584648132324
+    },
+    {
+      "pair": 2,
+      "hybrid_p50_ms": 730.3033179996419,
+      "hybrid_batch_p50_ms": 705.0680180036579,
+      "ratio": 0.9654454534519912,
+      "loss_diff": 0.0,
+      "weight_diff": 0.0,
+      "hybrid_final_loss": 4.302584648132324,
+      "hybrid_batch_final_loss": 4.302584648132324
+    },
+    {
+      "pair": 3,
+      "hybrid_p50_ms": 707.7058509967173,
+      "hybrid_batch_p50_ms": 677.7043349939049,
+      "ratio": 0.9576073647539314,
+      "loss_diff": 0.0,
+      "weight_diff": 0.0,
+      "hybrid_final_loss": 4.302584648132324,
+      "hybrid_batch_final_loss": 4.302584648132324
+    },
+    {
+      "pair": 4,
+      "hybrid_p50_ms": 705.5373570037773,
+      "hybrid_batch_p50_ms": 693.9998939997167,
+      "ratio": 0.9836472684408137,
+      "loss_diff": 0.0,
+      "weight_diff": 0.0,
+      "hybrid_final_loss": 4.302584648132324,
+      "hybrid_batch_final_loss": 4.302584648132324
+    },
+    {
+      "pair": 5,
+      "hybrid_p50_ms": 678.3717880025506,
+      "hybrid_batch_p50_ms": 705.4665609975928,
+      "ratio": 1.0399408900461826,
+      "loss_diff": 0.0,
+      "weight_diff": 0.0,
+      "hybrid_final_loss": 4.302584648132324,
+      "hybrid_batch_final_loss": 4.302584648132324
+    }
+  ],
+  "window_median_ratio": 0.9654454534519912,
+  "max_loss_diff": 0.0,
+  "max_weight_diff": 0.0
+}

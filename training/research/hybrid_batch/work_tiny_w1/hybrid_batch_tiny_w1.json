@@ -1,0 +1,68 @@
+{
+  "experiment": "P6 batched Rust AdamW update A/B (EXPERIMENTAL, not an adoption)",
+  "preregistration": "docs/TRANSFORMER_BLOCK_AUDIT.md P6 section (2026-12-07)",
+  "shape": "tiny",
+  "window": 1,
+  "num_pairs": 5,
+  "steps_per_pair": 20,
+  "seq_len": 128,
+  "token_budget": 1024,
+  "torch_version": "2.15.0+cpu",
+  "torch_threads": 5,
+  "cpu": "x86_64",
+  "pairs": [
+    {
+      "pair": 1,
+      "hybrid_p50_ms": 268.26492699910887,
+      "hybrid_batch_p50_ms": 282.9799789979006,
+      "ratio": 1.054852686720544,
+      "loss_diff": 0.0,
+      "weight_diff": 0.0,
+      "hybrid_final_loss": 4.657154083251953,
+      "hybrid_batch_final_loss": 4.657154083251953
+    },
+    {
+      "pair": 2,
+      "hybrid_p50_ms": 260.72040400322294,
+      "hybrid_batch_p50_ms": 261.4302139991196,
+      "ratio": 1.0027224949984654,
+      "loss_diff": 0.0,
+      "weight_diff": 0.0,
+      "hybrid_final_loss": 4.657154083251953,
+      "hybrid_batch_final_loss": 4.657154083251953
+    },
+    {
+      "pair": 3,
+      "hybrid_p50_ms": 268.44187900132965,
+      "hybrid_batch_p50_ms": 280.53742900374345,
+      "ratio": 1.0450583569427105,
+      "loss_diff": 0.0,
+      "weight_diff": 0.0,
+      "hybrid_final_loss": 4.657154083251953,
+      "hybrid_batch_final_loss": 4.657154083251953
+    },
+    {
+      "pair": 4,
+      "hybrid_p50_ms": 275.29113599302946,
+      "hybrid_batch_p50_ms": 271.24961300432915,
+      "ratio": 0.9853190950950101,
+      "loss_diff": 0.0,
+      "weight_diff": 0.0,
+      "hybrid_final_loss": 4.657154083251953,
+      "hybrid_batch_final_loss": 4.657154083251953
+    },
+    {
+      "pair": 5,
+      "hybrid_p50_ms": 263.5341960049118,
+      "hybrid_batch_p50_ms": 262.9621579981176,
+      "ratio": 0.9978293594703607,
+      "loss_diff": 0.0,
+      "weight_diff": 0.0,
+      "hybrid_final_loss": 4.657154083251953,
+      "hybrid_batch_final_loss": 4.657154083251953
+    }
+  ],
+  "window_median_ratio": 1.0027224949984654,
+  "max_loss_diff": 0.0,
+  "max_weight_diff": 0.0
+}

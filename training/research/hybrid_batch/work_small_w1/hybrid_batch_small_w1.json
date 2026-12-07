@@ -1,0 +1,68 @@
+{
+  "experiment": "P6 batched Rust AdamW update A/B (EXPERIMENTAL, not an adoption)",
+  "preregistration": "docs/TRANSFORMER_BLOCK_AUDIT.md P6 section (2026-12-07)",
+  "shape": "small",
+  "window": 1,
+  "num_pairs": 5,
+  "steps_per_pair": 20,
+  "seq_len": 128,
+  "token_budget": 1024,
+  "torch_version": "2.15.0+cpu",
+  "torch_threads": 5,
+  "cpu": "x86_64",
+  "pairs": [
+    {
+      "pair": 1,
+      "hybrid_p50_ms": 689.674361005018,
+      "hybrid_batch_p50_ms": 684.3470590029028,
+      "ratio": 0.9922756270156947,
+      "loss_diff": 0.0,
+      "weight_diff": 0.0,
+      "hybrid_final_loss": 4.302584648132324,
+      "hybrid_batch_final_loss": 4.302584648132324
+    },
+    {
+      "pair": 2,
+      "hybrid_p50_ms": 708.718702000624,
+      "hybrid_batch_p50_ms": 702.9786659986712,
+      "ratio": 0.9919008261165545,
+      "loss_diff": 0.0,
+      "weight_diff": 0.0,
+      "hybrid_final_loss": 4.302584648132324,
+      "hybrid_batch_final_loss": 4.302584648132324
+    },
+    {
+      "pair": 3,
+      "hybrid_p50_ms": 724.975359000382,
+      "hybrid_batch_p50_ms": 660.3841120013385,
+      "ratio": 0.9109055967252406,
+      "loss_diff": 0.0,
+      "weight_diff": 0.0,
+      "hybrid_final_loss": 4.302584648132324,
+      "hybrid_batch_final_loss": 4.302584648132324
+    },
+    {
+      "pair": 4,
+      "hybrid_p50_ms": 695.858478997252,
+      "hybrid_batch_p50_ms": 683.9367630018387,
+      "ratio": 0.982867614097923,
+      "loss_diff": 0.0,
+      "weight_diff": 0.0,
+      "hybrid_final_loss": 4.302584648132324,
+      "hybrid_batch_final_loss": 4.302584648132324
+    },
+    {
+      "pair": 5,
+      "hybrid_p50_ms": 709.2332360043656,
+      "hybrid_batch_p50_ms": 674.5836709960713,
+      "ratio": 0.9511450348780877,
+      "loss_diff": 0.0,
+      "weight_diff": 0.0,
+      "hybrid_final_loss": 4.302584648132324,
+      "hybrid_batch_final_loss": 4.302584648132324
+    }
+  ],
+  "window_median_ratio": 0.982867614097923,
+  "max_loss_diff": 0.0,
+  "max_weight_diff": 0.0
+}
