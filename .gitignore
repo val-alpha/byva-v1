@@ -22,3 +22,6 @@ venv/
 fuzz/artifacts/
 fuzz/corpus/
 fuzz/target/
+
+# EXPERIMENTAL rust AdamW cdylib build artifact
+training/rust_ops/*.so

@@ -1149,3 +1149,50 @@ feature, D-0031/D-0032 default state pinned explicitly. Result JSONs:
   the same thread budget; no claim is made here about which specific
   kernel dominates the gap. This measurement records the head-to-head
   fact at equal protocol, not a kernel-level attribution.
+
+## P5 hybrid optimizer mode A/B - EXPERIMENTAL preregistration (2026-12-07, recorded BEFORE the runs)
+
+Status: EXPERIMENT ONLY, by owner instruction. NOT an adoption, NOT a
+replacement for D-0022, NO decision record, and the default optimizer
+stays torch AdamW. The purpose is to validate, under the same conditions
+as P4, the earlier hybrid research result (training/research/hybrid_adamw,
+2026-12-04: hybrid beat plain PyTorch +10.5%/+15.0% at a 4-CPU cgroup) so
+the owner can decide later whether to use it for real training runs.
+
+Implementation under test (opt-in only):
+
+- `training/train.py --optimizer adamw-rust`: torch keeps GEMMs, autograd,
+  and cross-entropy; a standalone Rust cdylib
+  (`training/rust_ops/adamw_rust.rs`, built on demand) performs the AdamW
+  update in place on CPU tensor memory via ctypes (zero copy). Update math
+  matches torch.optim.AdamW. CPU fp32 only; fp16/cuda rejected.
+- Default `--optimizer adamw` (torch AdamW) is unchanged in behavior.
+- Checkpoint format unchanged (v2); the Rust optimizer stores/loads a
+  torch AdamW-compatible state_dict, so save/resume keeps working.
+
+Protocol (same measurement discipline as P4):
+
+- Arms: `pytorch` (torch.optim.AdamW) vs `hybrid` (RustAdamW), same
+  `DecoderOnlyTransformer`, identical init (single seeded state_dict copied
+  into each arm), identical deterministic cycling batches (1024 token
+  budget, seq 128, batch 8), fp32 both arms, torch 2.15.0+cpu 5 threads.
+- Shapes: TINY (d256/4L/8H/ffn1024) at 40 steps/pair; SMALL (d512/8L/8H/
+  ffn2048) at 20 steps/pair (cross-implementation fp32 horizon limit,
+  same rationale as P4 amendment 1).
+- 5 interleaved pairs x 2 windows per shape; per-step wall = zero_grad +
+  forward + backward + optimizer.step (batch prep excluded, first 2 steps
+  dropped as warmup), the P4 metric.
+- Parity per pair: max abs per-step loss diff <= 5e-3 AND final max abs
+  weight diff <= 4e-3. The 4e-3 weight gate is justified by the recorded
+  hybrid parity plateau (3.64e-03 abs at 300 steps, saturated; horizons
+  here are 20-40 steps). Parity FAIL aborts the measurement.
+- Metric: per-pair ratio p50(hybrid)/p50(torch); window statistic = median
+  of the 5 pair ratios.
+- Harness: `training/bench_hybrid_ab.py`; result JSONs under
+  `training/research/hybrid_mode/work_*/`.
+
+Disposition rule (fixed before the runs): the experiment is reported
+as-is. If the window median ratio < 1.0 in BOTH windows for a shape, the
+record says the mode is faster than pure PyTorch under these conditions;
+otherwise the record says it is not. No adoption, no default change, and
+no K6/D-0022 implication is derived from this experiment either way.
