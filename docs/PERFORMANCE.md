@@ -1129,3 +1129,33 @@ seed 1, both arms fully pinned, 2 windows): ratios 0.903 (-9.7%) and
 window 1 PARTIAL, window 2 NON-WIN, below the 10% both-windows gate at
 this host's variance. Flag stays opt-in, no default flip, nothing
 reverted. Result JSONs under `training/research/p2_glue/`.
+
+## P4 head-to-head PyTorch re-run, TINY + SMALL (2026-12-07)
+
+Preregistered head-to-head (protocol, preregistration, amendment 1, and
+full results in `docs/TRANSFORMER_BLOCK_AUDIT.md` P4 section; harness
+`training/bench_p4_headtohead_ab.py`, result JSONs under
+`training/research/p4_headtohead/work_*/`). Interleaved 5 pairs x 2
+windows per shape, same init checkpoint (`--save-init`), same cycling
+batches, AdamW lr 1e-3 wd 1e-2 seed 1, fp32; Rust arm = release
+`byva-cli` (`faer-gemm`) at the D-0031/D-0032 default state with all
+discriminator flags pinned; PyTorch arm = `training/train.py` math,
+torch 2.15.0+cpu, 5 threads. Parity gates (loss 5e-3 / weight 1e-3)
+PASS in all 4 windows.
+
+| shape | steps/pair | window median ratio p50(Rust)/p50(PyTorch) | parity |
+|---|---|---|---|
+| TINY (d256/4L, 11.7M params) | 40 | 1.891 / 1.871 | PASS both windows |
+| SMALL (d512/8L, 42.5M params) | 20 | 2.353 / 2.383 | PASS both windows |
+
+K6 disposition (preregistered rule): **FAIL**. At the new default state
+the ne2410 Rust trainer is ~1.9x slower than PyTorch on TINY and ~2.4x
+slower on SMALL; the gap WIDENS with scale, so the earlier "~0.56x"
+single-shape figure (TB6 section above) is superseded and the TINY
+undercredit hypothesis is rejected. SMALL was measured at a 20-step
+horizon per preregistered amendment 1 (fp32 trajectory decoherence from
+step 26 at 40 steps; short-horizon parity margin >= 100x). Implication
+for D-0022: further compute-front optimization (P3) does not change the
+head-to-head conclusion at this evidence level; the decision on
+continuing P3 vs alternative directions is deferred to the project
+owner.

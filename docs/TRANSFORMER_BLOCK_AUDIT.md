@@ -1036,3 +1036,116 @@ Observations (no action taken):
   reshape elimination, add/mul clone fusion, fused slice+head-reshape,
   drop-graph pooling, arena-owned node storage - all below the gate at
   this host's variance, individually and bundled.
+
+## P4 head-to-head PyTorch re-run + non-TINY evidence - preregistration (2026-12-07, recorded BEFORE the runs)
+
+Scope: external-validity measurement only. NO trainer or runtime code
+changes; this PR adds one bench harness and docs. Motivation: the
+recorded K6 disposition compares Rust TINY vs PyTorch TINY (0.56x,
+~528.5 vs ~282-298 ms/step) on one shape and one session family, which
+is too narrow for external claims. P4 measures (a) a fresh PyTorch
+baseline against the CURRENT default state (D-0031/D-0032 defaults,
+P1/P2 flags off) and (b) a second shape, SMALL (D-0013), so the ratio
+is not a TINY artifact.
+
+Protocol (fixed before any run):
+
+- Shapes: TINY (d=256, 4 layers, 8 heads, ffn 1024) and SMALL (d=512,
+  8 layers, 8 heads, ffn 2048), both at seq-len 128 and token-budget
+  1024 (identical workload per step; only model size changes).
+- Corpus: the same deterministic synthetic bilingual corpus for both
+  shapes (600 docs, real `build_shards.py` pipeline, docs-per-shard
+  100), built once per workdir and reused.
+- Rust arm: `byva-cli train` (single release binary built with the
+  `faer-gemm` feature), AdamW, seed 1, lr 1e-3, weight-decay 0.01,
+  `--save-init` for the shared init checkpoint. Flags pinned
+  explicitly: `GEMM_BACKEND=faer GRAPH_ARENA=1 LN_AVX2=1 CE_NN_FORM=1`
+  (the D-0031/D-0032 default state) and the experiment flags explicit
+  off: `RESHAPE_SINGLE_COPY=0 CE_PROBS_ARENA=0 GTABLE_ROW_MAJOR=0
+  SOFTMAX_ILP4=0 FUSED_CE=0 BF16_PROBS=0`. SIMD/FMA/AVX512/THREADS stay
+  unset (runtime auto-detect; identical for the single Rust arm and
+  recorded).
+- PyTorch arm: `training/train.py` math (`DecoderOnlyTransformer` +
+  AdamW), loaded from the SAME init checkpoint the Rust run used, fed
+  the SAME deterministic cycling batches (parity_rust_ne2410.py
+  batching), per-step wall time = forward + backward + optimizer.step
+  (batch prep excluded, first 2 steps dropped as warmup), torch
+  defaults (threads not pinned; version recorded).
+- Windows: 2 independent windows per shape; each window = 5 interleaved
+  pairs, pair = (PyTorch 40 steps, Rust 40 steps), pairs alternate
+  P,R,P,R... to spread machine-noise drift.
+- Metric: per-pair ratio = p50(Rust step times)/p50(PyTorch step
+  times); window statistic = median of the 5 pair ratios; the aggregate
+  window p50s are reported alongside. Parity per pair: max abs per-step
+  loss diff <= 5e-3 AND final weight max abs diff <= 1e-3 (same init,
+  same batches, same AdamW, fp32 both sides; the same gates as
+  parity_rust_ne2410.py).
+- Disposition (fixed before the runs): the K6 bar is >= 2x PyTorch
+  throughput. PASS only if the window median ratio <= 0.50 in BOTH
+  windows for BOTH shapes. Otherwise FAIL, recorded honestly with the
+  per-shape numbers; this measurement then supersedes the 0.56x
+  single-shape figure as the external-validity record and informs
+  whether further compute-front work (P3) is justified. Parity FAIL
+  stops the measurement (no ratios reported) until explained.
+- Honesty: torch version, CPU model, core count, and both arm
+  configurations are recorded in the result JSON; nothing else runs on
+  the box during the windows; results are committed as-is, including
+  non-winning windows.
+
+Usage: `python3 training/bench_p4_headtohead_ab.py --shape tiny --window 1`
+
+### P4 amendment 1 (2026-12-07, recorded BEFORE the SMALL re-measurement)
+
+- Event: the preregistered SMALL run aborted on window 1, pair 1, parity
+  FAIL: max abs loss diff 3.412e-02 > 5e-3 at the 40-step horizon. Per
+  the preregistered rule the measurement stopped and no ratios were
+  reported for SMALL.
+- Diagnosis (evidence: `training/research/p4_headtohead/small_parity_divergence_diagnostic.md`):
+  per-step loss diff stays <= 4.8e-05 through step 25, then grows
+  exponentially from step 26 (1.6e-04) to 3.4e-02 at step 38; final
+  weight diff 1.174e-02. This is fp32 trajectory decoherence (chaotic
+  amplification of rounding differences), not a semantic mismatch: the
+  6-step weight diff is 1.023e-04 and TINY stays at 6.59e-05 over 40
+  steps with the identical code path.
+- Amendment: the SMALL measurement horizon is reduced from 40 to 20
+  steps per pair, where the measured parity margin is >= 100x below the
+  loss gate (max diff 2.973e-05 through step 20). Everything else is
+  unchanged (5 pairs, 2 windows, gates 5e-3/1e-3, same flags, same
+  corpus). TINY keeps the preregistered 40-step horizon. The SMALL
+  ratios are therefore measured at a 20-step horizon and are labeled as
+  such wherever they are quoted.
+- The aborted 40-step SMALL timing is NOT used for the K6 disposition.
+
+### P4 results and K6 disposition (2026-12-07)
+
+All four windows completed with parity PASS (gates 5e-3 loss / 1e-3
+weight). Machine: Intel Xeon 6985P-C, 5 cores, torch 2.15.0+cpu with 5
+threads, Rust release build of commit `20f8a52` with the `faer-gemm`
+feature, D-0031/D-0032 default state pinned explicitly. Result JSONs:
+`training/research/p4_headtohead/work_{shape}_w{window}/p4_{shape}_w{window}.json`.
+
+| shape | window | steps/pair | Rust p50 (pair medians) | PyTorch p50 median | window median ratio | parity (loss / weight) |
+|---|---|---|---|---|---|---|
+| TINY | 1 | 40 | 567.3 / 541.5 / 573.4 / 524.0 / 569.5 ms | 289.9 ms | **1.891** | 6.59e-05 / 1.73e-04 PASS |
+| TINY | 2 | 40 | 555.7 / 537.4 / 577.1 / 553.2 / 537.2 ms | 300.0 ms | **1.871** | 6.59e-05 / 1.73e-04 PASS |
+| SMALL | 1 | 20 | 1841.0 / 1805.0 / 1799.0 / 1796.0 / 1866.0 ms | 765.8 ms | **2.353** | 4.80e-05 / 1.02e-04 PASS |
+| SMALL | 2 | 20 | 1812.0 / 1854.0 / 1805.0 / 1816.0 / 1785.0 ms | 759.1 ms | **2.383** | 4.80e-05 / 1.02e-04 PASS |
+
+- K6 disposition (preregistered rule): **FAIL**, unanimously and
+  consistently across both shapes and all 4 windows. The Rust trainer is
+  1.87x to 1.89x SLOWER than PyTorch on TINY and 2.35x to 2.38x slower
+  on SMALL at the D-0031/D-0032 default state. The >= 2x throughput bar
+  is not approached; the direction is the opposite.
+- The earlier "~0.56x of PyTorch" single-shape figure is superseded by
+  this record. Scaling to SMALL makes the gap WIDER (ratio grows from
+  ~1.88 to ~2.37), which rejects the hypothesis that TINY undercredits
+  the Rust trainer.
+- SMALL horizon note: SMALL was measured at 20 steps per pair per
+  amendment 1 above (fp32 trajectory decoherence from step 26 at the
+  40-step horizon); parity inside the measured horizon passed with
+  >= 100x margin on both windows.
+- Honest caveats: PyTorch on this host dispatches to its tuned CPU GEMM
+  (5 threads), while the Rust trainer runs its own faer-based GEMM at
+  the same thread budget; no claim is made here about which specific
+  kernel dominates the gap. This measurement records the head-to-head
+  fact at equal protocol, not a kernel-level attribution.
