@@ -56,6 +56,38 @@ class TestRustAdamWKernel(unittest.TestCase):
         for torch_p, rust_p in zip(torch_params, rust_params):
             torch.testing.assert_close(rust_p.detach(), torch_p.detach(), atol=1e-5, rtol=1e-5)
 
+    def test_batched_kernel_bit_identical_to_per_tensor(self):
+        shapes = [(64, 32), (32,), (48, 16), (16,), (8, 8)]
+        weights = [torch.randn(shape) for shape in shapes]
+        per_tensor = RustAdamW(
+            [w.detach().clone().requires_grad_(True) for w in weights], lr=1e-2
+        )
+        batched = RustAdamW(
+            [w.detach().clone().requires_grad_(True) for w in weights],
+            lr=1e-2, batched=True,
+        )
+        generator = torch.Generator().manual_seed(17)
+        for iteration in range(6):
+            grads = [torch.randn(shape, generator=generator) for shape in shapes]
+            for opt in (per_tensor, batched):
+                for offset, (p, grad) in enumerate(zip(opt.params, grads)):
+                    if iteration >= 3 and offset >= 3:
+                        p.grad = None
+                    else:
+                        p.grad = grad.clone()
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+        for p_a, p_b in zip(per_tensor.params, batched.params):
+            self.assertTrue(torch.equal(p_a.detach(), p_b.detach()))
+        for index in per_tensor.state:
+            for key in ("exp_avg", "exp_avg_sq"):
+                self.assertTrue(
+                    torch.equal(per_tensor.state[index][key], batched.state[index][key])
+                )
+            self.assertEqual(
+                per_tensor.state[index]["step"], batched.state[index]["step"]
+            )
+
     def test_state_dict_roundtrip_into_torch_adamw(self):
         torch.manual_seed(3)
         base = torch.randn(64, 16)
@@ -88,26 +120,31 @@ class TestRustAdamWKernel(unittest.TestCase):
                              ffn_hidden=64, max_seq_len=64)
         stream = smoke_token_stream(4000)
         train_x, train_y, val_x, val_y = make_sequences(stream, 64)
-        with tempfile.TemporaryDirectory() as tmp:
-            ckpt = Path(tmp) / "ck.pt"
-            model, state = train(
-                config, train_x, train_y, val_x[:64], val_y[:64],
-                steps=3, batch_size=4, log_every=0, checkpoint_path=ckpt,
-                checkpoint_every=0, generator_seed=1, optimizer_kind="adamw-rust",
-            )
-            self.assertEqual(state.step, 3)
-            self.assertTrue(all(math.isfinite(t) for t in state.loss_history))
-            model2, state2 = train(
-                config, train_x, train_y, val_x[:64], val_y[:64],
-                steps=2, batch_size=4, log_every=0, checkpoint_path=ckpt,
-                checkpoint_every=0, generator_seed=1, optimizer_kind="adamw-rust",
-                resume=True,
-            )
-            self.assertEqual(state2.step, 5)
-            self.assertEqual(len(state2.loss_history), 5)
-            _, _, _, _ = load_checkpoint(
-                ckpt, optimizer_kind="adamw-rust"
-            )
+        for optimizer_kind in ("adamw-rust", "adamw-rust-batch"):
+            with self.subTest(optimizer_kind=optimizer_kind):
+                with tempfile.TemporaryDirectory() as tmp:
+                    ckpt = Path(tmp) / "ck.pt"
+                    model, state = train(
+                        config, train_x, train_y, val_x[:64], val_y[:64],
+                        steps=3, batch_size=4, log_every=0, checkpoint_path=ckpt,
+                        checkpoint_every=0, generator_seed=1,
+                        optimizer_kind=optimizer_kind,
+                    )
+                    self.assertEqual(state.step, 3)
+                    self.assertTrue(
+                        all(math.isfinite(t) for t in state.loss_history)
+                    )
+                    model2, state2 = train(
+                        config, train_x, train_y, val_x[:64], val_y[:64],
+                        steps=2, batch_size=4, log_every=0, checkpoint_path=ckpt,
+                        checkpoint_every=0, generator_seed=1,
+                        optimizer_kind=optimizer_kind, resume=True,
+                    )
+                    self.assertEqual(state2.step, 5)
+                    self.assertEqual(len(state2.loss_history), 5)
+                    _, _, _, _ = load_checkpoint(
+                        ckpt, optimizer_kind=optimizer_kind
+                    )
 
 
 if __name__ == "__main__":

@@ -254,10 +254,12 @@ def load_checkpoint(
     config = ModelConfig(**payload["config"])
     model = DecoderOnlyTransformer(config)
     model.load_state_dict(payload["model"])
-    if optimizer_kind == "adamw-rust":
+    if optimizer_kind in ("adamw-rust", "adamw-rust-batch"):
         from rust_adamw import RustAdamW
 
-        optimizer: torch.optim.Optimizer = RustAdamW(model.parameters(), lr=1e-3)
+        optimizer: torch.optim.Optimizer = RustAdamW(
+            model.parameters(), lr=1e-3, batched=optimizer_kind == "adamw-rust-batch"
+        )
     else:
         optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
     optimizer.load_state_dict(payload["optimizer"])
@@ -327,14 +329,16 @@ def train(
         raise ValueError("--fp16 requires a CUDA device")
     torch.manual_seed(generator_seed)
     model = DecoderOnlyTransformer(config).to(device)
-    if optimizer_kind == "adamw-rust":
+    if optimizer_kind in ("adamw-rust", "adamw-rust-batch"):
         if device.type != "cpu":
-            raise ValueError("--optimizer adamw-rust supports CPU tensors only")
+            raise ValueError(f"--optimizer {optimizer_kind} supports CPU tensors only")
         if use_fp16:
-            raise ValueError("--optimizer adamw-rust does not support fp16")
+            raise ValueError(f"--optimizer {optimizer_kind} does not support fp16")
         from rust_adamw import RustAdamW
 
-        optimizer: torch.optim.Optimizer = RustAdamW(model.parameters(), lr=lr)
+        optimizer: torch.optim.Optimizer = RustAdamW(
+            model.parameters(), lr=lr, batched=optimizer_kind == "adamw-rust-batch"
+        )
     else:
         optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
     scaler = torch.amp.GradScaler(enabled=use_fp16)
@@ -543,12 +547,13 @@ def main() -> int:
     )
     parser.add_argument(
         "--optimizer",
-        choices=("adamw", "adamw-rust"),
+        choices=("adamw", "adamw-rust", "adamw-rust-batch"),
         default="adamw",
         help=(
-            "optimizer backend; adamw-rust is an EXPERIMENTAL hybrid mode that "
-            "runs the AdamW update in a standalone Rust kernel on CPU tensor "
-            "memory (default stays torch AdamW)"
+            "optimizer backend; adamw-rust and adamw-rust-batch are EXPERIMENTAL "
+            "hybrid modes that run the AdamW update in a standalone Rust kernel "
+            "on CPU tensor memory (batched issues one kernel call per step); "
+            "default stays torch AdamW"
         ),
     )
     parser.add_argument("--checkpoint", type=Path, default=None)
