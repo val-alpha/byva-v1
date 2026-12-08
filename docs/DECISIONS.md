@@ -598,3 +598,33 @@ so each window isolates exactly its candidate). Results CONFIRM window 1:
   the D-0032 flip with an unpinned control arm, both arms measured the
   same nn-form path (ratio 1.017, pure noise). Committed result JSONs for
   both windows: `training/research/tb6_ce_nnform/`.
+
+## D-0033: Standard method names for the three training tracks
+
+- Status: Accepted (docs-only naming standard; no code, flag, or default
+  change in this record)
+- Date: 2026-12-08
+- Decision: the three training tracks get standardized names, mapped to
+  their real entry points, and documented in `docs/TRAINING_METHODS.md`:
+  `pytorch` (`training/train.py`, `--optimizer adamw`, the official
+  default and numerical reference), `ne2410-hybrid-pytorch`
+  (`training/train.py`, `--optimizer adamw-rust` or
+  `--optimizer adamw-rust-batch`, EXPERIMENT ONLY), and `ne2410-native`
+  (`byva-cli train`, D-0022, not default, K6 FAIL recorded honestly).
+- Rationale: owner direction recorded 2026-12-08. The project goal is
+  building the model end to end; the training path does not have to be
+  100 percent Rust, and additional training methods exist for comparison
+  only. Method names must be legitimized by a decision record before
+  they are used in docs, so the EXPERIMENT ONLY status cannot be
+  laundered through a rename.
+- Consequences: docs may now use these three names, always with the
+  status that `docs/TRAINING_METHODS.md` records. The EXPERIMENT ONLY
+  label stays attached to the `ne2410-hybrid-pytorch` name until the
+  owner changes the status through another documented decision; the
+  default optimizer remains torch AdamW; no K6/D-0022 implication is
+  created by this record. Flag unification (a `--method` front door,
+  `--checkpoint` vs `--out`) is explicitly future work, listed in
+  `docs/TRAINING_METHODS.md`, not part of this record. Measured numbers
+  cited in the methods page come from the P4, P5, and P6 records in
+  `docs/TRANSFORMER_BLOCK_AUDIT.md` (PR #32, #33, #34) and are quoted
+  without re-measurement.
