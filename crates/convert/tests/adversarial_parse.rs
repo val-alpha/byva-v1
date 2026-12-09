@@ -5,7 +5,7 @@
 //! the battery runs in the ordinary `cargo test` gate (stable toolchain, no
 //! nightly required) and pins the parser's behavior on a fixed set of
 //! hostile inputs. Every case must resolve to `Ok` or a typed
-//! `ConvertError` — a panic, an arithmetic overflow, or an abort is a
+//! `ConvertError`: a panic, an arithmetic overflow, or an abort is a
 //! failure.
 
 use byva_convert::ConvertError;
@@ -27,7 +27,7 @@ fn parse_input(bytes: &[u8]) -> Result<Value, ConvertError> {
     parse(bytes, &NeverResolver)
 }
 
-/// Case must yield `Ok` or a typed error — never panic.
+/// Case must yield `Ok` or a typed error, never panic.
 fn assert_no_panic(bytes: &[u8]) {
     let _ = parse_input(bytes);
 }

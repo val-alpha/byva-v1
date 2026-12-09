@@ -1,11 +1,11 @@
-# Phase 6 Report — SFT and Model Identity (smoke-scale)
+# Phase 6 Report: SFT and Model Identity (smoke-scale)
 
 Date: 2026-11-28. Branch: `vibe/phase6-sft-15e4a3` (stacked on the R0–R6
 branch `vibe/rust-training-proposal-95b581`, D-0022/D-0025).
 
 ## Scope implemented
 
-- `byva_autodiff`: `cross_entropy_tied_masked` op — per-row weighted mean
+- `byva_autodiff`: `cross_entropy_tied_masked` op, per-row weighted mean
   cross-entropy (`sum(loss_i * w_i) / sum(w_i)`), returning 0.0 with zero
   gradients when `sum(w_i) == 0`, so all-zero-mask batches are well defined.
   The unmasked `cross_entropy_tied` was refactored onto the shared
@@ -17,7 +17,7 @@ branch `vibe/rust-training-proposal-95b581`, D-0022/D-0025).
   identity dataset (10 curated pairs, Indonesian + English), and GPT-style
   stream packing (windows `seq_len + 1`, canonical 90/10 split, per-target
   loss masks: response tokens + closing `<|end|>` only).
-- `byva_trainer`: masked-loss training — `Trainer::new_masked`,
+- `byva_trainer`: masked-loss training, `Trainer::new_masked`,
   `Trainer::fine_tune` (loads a Rust checkpoint, dims must match except
   `seq_len` may be shorter, position-embedding prefix copied, fresh
   optimizer), `Trainer::set_loss_masks`, `Trainer::resume_masked`
@@ -40,8 +40,8 @@ branch `vibe/rust-training-proposal-95b581`, D-0022/D-0025).
 
 | Phase 6 gate item | Status |
 |---|---|
-| Held-out format / schema / tool-selection / multi-step evals | ATTEMPTED (addendum below) — tool protocol implemented end-to-end (D-0027); held-out gate NOT PASSED at smoke scale |
-| Identity recall (smoke-scale, recorded user scoping) | PASSED — see below |
+| Held-out format / schema / tool-selection / multi-step evals | ATTEMPTED (addendum below), tool protocol implemented end-to-end (D-0027); held-out gate NOT PASSED at smoke scale |
+| Identity recall (smoke-scale, recorded user scoping) | PASSED, see below |
 
 Identity-recall gate (smoke-scale, 2026-11-28, 5-core Xeon 6985P-C, release
 build): base `byva-cli train` d32/2L/2H/ffn64/vocab 32768/seq 64 for 10 steps
@@ -61,7 +61,7 @@ smoke-scale identity check, not the full Phase 6 gate.
 
 `crates/convert/tests/rust_checkpoint.rs`: a trainer-initialized Rust
 checkpoint converts to runtime weights whose forward pass reproduces the
-trainer's masked-capable cross-entropy on the same tokens —
+trainer's masked-capable cross-entropy on the same tokens,
 trainer 10.372939 vs runtime 10.372940, max diff **9.537e-7** (tolerance
 1e-3). The fine-tune → save → convert → serve path is numerically anchored.
 
@@ -80,7 +80,7 @@ JSONL round trip.
 
 See D-0025 in `docs/DECISIONS.md`.
 
-## Addendum — full gate attempt: tool behavior (held-out), NOT PASSED at smoke scale
+## Addendum: full gate attempt: tool behavior (held-out), NOT PASSED at smoke scale
 
 Date: 2026-11-28. The Phase 6 full-scope gate item ("held-out format,
 schema, tool-selection, and multi-step evaluations") was implemented
@@ -102,9 +102,9 @@ Controlled experiments isolating the cause:
 - d32/2L plateaus at held-out ~0.83-0.85 under every variation tried:
   lr 1e-3 and 3e-3, staged decay (3e-3 → 1e-3 → 3e-4), a signature-style
   spec decoupled from the call JSON, chained identity→tools SFT, and a
-  longer base pretraining (1500 steps on the small corpus — degenerate).
+  longer base pretraining (1500 steps on the small corpus, degenerate).
 - Parameter accounting explains the plateau: d32/2L has ~22k non-embedding
-  parameters (1.05M of 1.07M total is the tied embedding table) — too small
+  parameters (1.05M of 1.07M total is the tied embedding table), too small
   to both memorize the 66-example dataset and learn digit copying into the
   call JSON. The earlier 22-example run that converged (0.0652) memorized
   only 4 distinct calls, which is exactly the replay behavior that failed
@@ -128,26 +128,26 @@ and tested (12 trainer lib tests) and unchanged by that retry.
 `cargo clippy --workspace --all-targets -- -D warnings`,
 `cargo test --workspace --all-targets` (29 test binaries, 0 failures,
 including the 3 new tool-behavior tests), `cargo doc --workspace
---no-deps`, `python3 -m unittest discover -s training/tests` — all clean
+--no-deps`, `python3 -m unittest discover -s training/tests`, all clean
 on this addendum's tree.
 
 ## Addendum decision record
 
 See D-0027 in `docs/DECISIONS.md`.
 
-## Addendum 3 — depth-first gate attempt (d64/16L): FAIL, points at the SFT task, not raw capacity
+## Addendum 3: depth-first gate attempt (d64/16L): FAIL, points at the SFT task, not raw capacity
 
 Date: 2026-11-29. Addendum 2's capacity hypothesis was tested with a
 deeper gate model: d64/**16L**/4H/ffn128 (~533k non-embedding parameters,
-7x the 2L gate) — a depth-first design nod to current frontier practice
+7x the 2L gate), a depth-first design nod to current frontier practice
 (e.g. Thinking Machines' Inkling: a 66-layer MoE; its repeated-layer
 Inkling 2 Mini is noted as a future idea at our scale).
 
 Run (stable regime from Addendum 2: base 4000 steps lr 3e-4 + warmup 50 +
-clip 1.0 — pretraining converges cleanly; SFT 6000 steps lr 3e-4 +
+clip 1.0, pretraining converges cleanly; SFT 6000 steps lr 3e-4 +
 warmup 50 + clip 1.0, seed 7): **FAIL, 7 of 8 checks** (one no-tool check
 passed vacuously on degenerate output). SFT masked loss ended at 5.68 /
-held-out 5.90 — **worse** than the 2L attempt (3.66) — and generations
+held-out 5.90, **worse** than the 2L attempt (3.66), and generations
 degenerate into `:.` punctuation spam; arithmetic prompts emit
 unterminated tool calls.
 
@@ -156,30 +156,29 @@ The SFT task fails to converge at both 2L and 16L under the stable
 regime, while converging runs exist: the identity gate (d32/2L, seq 64,
 lr 1e-3, repeat 32, 1000 steps → held-out 0.0644) and an early 22-example
 tool run (0.0652). The next lever is the SFT task/schedule/dataset
-composition — curriculum over the 66 examples (few call templates first,
-then widen), shorter sequences, and/or a higher SFT lr on a healthy base
-— not more layers at this width.
+composition, curriculum over the 66 examples (few call templates first,
+then widen), shorter sequences, and/or a higher SFT lr on a healthy base, not more layers at this width.
 
 `training/bench_tools.py` carries the 16L gate flags for reproducibility;
 `--clip-norm` requires the D-0028 trainer.
 
-## Addendum 2 — d64 gate retry with D-0028 clipping: FAIL, root cause revised
+## Addendum 2: d64 gate retry with D-0028 clipping: FAIL, root cause revised
 
 Date: 2026-11-29. After the opt-in global-norm gradient clipping landed
 (D-0028, `--clip-norm`), the d64/2L/4H/ffn128 gate was retried
 (base 4000 steps + SFT 6000 steps, clip 1.0, SFT lr 3e-3 + warmup 50):
-**FAIL, 6 of 8 checks** — the model degenerated into repeated `'bbbb...'`
+**FAIL, 6 of 8 checks**, the model degenerated into repeated `'bbbb...'`
 spam. Checkpoint loss history: eval 1.41 at step 100 (good) then monotone
 divergence from step 150 (1.89 → 4.67 → ~6-7).
 
 Root-cause revision (controlled pretraining runs, d64/2L, no SFT mask,
 600 steps each, seed 1):
 
-- lr 1e-3, warmup 0, no clip: collapse — train loss 0.43 at step 300 then
+- lr 1e-3, warmup 0, no clip: collapse, train loss 0.43 at step 300 then
   3.11/4.13; held-out 4.82. Same failure with **no SFT involved**, so the
   instability is in the base training regime, not in tool-SFT masking.
-- lr 1e-3, warmup 50: still unstable — spike 0.29 → 3.24 at step 500.
-- lr 3e-4, warmup 50: **stable** — monotone 7.01 → 0.76, held-out 3.16.
+- lr 1e-3, warmup 50: still unstable, spike 0.29 → 3.24 at step 500.
+- lr 3e-4, warmup 50: **stable**, monotone 7.01 → 0.76, held-out 3.16.
 - Key fact: global-norm clipping is ~inert under AdamW. AdamW is
   invariant to a global gradient rescale (m and v rescale together, only
   eps breaks exactness), so `--clip-norm` cannot fix a too-high lr. The
@@ -195,7 +194,7 @@ shows a noisy descent (spike to 12.2 at step 300) that plateaus at
 ~3.75 from step ~650 instead of converging.
 
 Conclusion (updated): with training stabilized, the remaining blocker is
-the structural capacity wall already seen at d32 — a 2-layer smoke-scale
+the structural capacity wall already seen at d32, a 2-layer smoke-scale
 model (~76k non-embedding parameters at d64) cannot fit the 66-example
 tool-behavior protocol well enough to pass held-out behavioral checks.
 Clipping (D-0028) stays in the trainer as a safety measure, but the
@@ -206,7 +205,7 @@ curriculum change, not optimizer tuning at this scale.
 `training/bench_tools.py` in this tree carries the v2 gate flags
 (d64 + stable lr 3e-4/warmup 50 + clip 1.0) so the run is reproducible;
 the `--clip-norm` flags require the D-0028 trainer.
-## Addendum 4 — SFT packing root cause FIXED (D-0029): loss crashes below the old plateau; full gate still FAIL (1/8) at smoke scale — remaining blocker is model capacity
+## Addendum 4: SFT packing root cause FIXED (D-0029): loss crashes below the old plateau; full gate still FAIL (1/8) at smoke scale: remaining blocker is model capacity
 
 Date: 2026-11-29. Follows Addendum 3. Decisions: D-0029 (packing fix),
 D-0028 (clipping flags, PR #9).
@@ -215,7 +214,7 @@ D-0028 (clipping flags, PR #9).
 traced to `build_dataset` packing, not capacity or optimizer tuning: flat
 `seq_len + 1` window slicing cut examples mid-conversation, so 29.9% of
 loss-1 tokens (1661/5550, tokenizer-mirroring simulation of the 24-example
-add set) were supervised in windows without their example's `<|bos|>` —
+add set) were supervised in windows without their example's `<|bos|>`,
 fragmented responses without prompt context, i.e. contradictory targets.
 A second effect: with learned absolute positions (D-0013), flat windows
 place the same conversation at varying absolute positions while inference
@@ -241,7 +240,7 @@ every pre-fix configuration (d32, d64, 16L, curriculum) was pinned at
 1.6-5.7. lr 1e-3 remains unstable even with eps 1e-5 + clip 1.0
 (oscillates 2.5-3.2); the stable regime is lr 3e-4. Resuming with an
 extended step target re-plans the cosine decay and kicked a converged
-run out of its minimum (0.55 -> 3.4) — recorded as an operational
+run out of its minimum (0.55 -> 3.4), recorded as an operational
 hazard: chain runs with fresh `--base` fine-tunes at lower lr instead.
 
 **Curriculum (add-only 24 -> add+multiply 48 -> built-in 66) with the
@@ -256,7 +255,7 @@ empty/degenerate) to near-misses (calls emitted but unterminated, or
 zero calls).
 
 **Honest conclusion.** The packing fix is real, necessary, and
-supervision is now boundary-clean — but it is not sufficient at this
+supervision is now boundary-clean, but it is not sufficient at this
 scale: d64/2L (~76k non-embedding parameters) still cannot fit the
 66-example tool protocol to the precision greedy decoding needs
 (the historical convergent runs that generated valid calls were 4-22
@@ -266,7 +265,7 @@ gate on a larger gate model (e.g. 4L/d128) or simplify the task surface;
 optimizer-level tuning at this scale is exhausted. Backups are kept
 (gate not passed).
 
-## Addendum 5 — task-simplification experiment (compact `name(a,b)` calls): REJECTED at smoke scale; capacity confirmed as the blocker
+## Addendum 5: task-simplification experiment (compact `name(a,b)` calls): REJECTED at smoke scale; capacity confirmed as the blocker
 
 Date: 2026-11-29. The remaining hypothesis after addendum 4 was that the
 ~14-token JSON call target is too long for the smoke-scale model's
@@ -285,15 +284,15 @@ Experiments (all from the 100-step d64/2L base, seed 7, lr 3e-4, warmup
 | Variant | Data | Held-out | Behavioral (held-out checks) |
 |---|---|---|---|
 | JSON add-only (addendum 4 best) | 24 add | 0.55 | call emitted, unterminated |
-| **Compact add-only** (same 24 add, call form only change) | 24 add | **0.7729** | **0/5** — wrong arguments even on in-distribution pairs (`add(9,2)` for "2 ditambah 3"), unterminated calls |
+| **Compact add-only** (same 24 add, call form only change) | 24 add | **0.7729** | **0/5**, wrong arguments even on in-distribution pairs (`add(9,2)` for "2 ditambah 3"), unterminated calls |
 | Compact mixed | 24 add + 8 capitals | 0.740 | 0/6 tool checks; no-tool passes vacuously (wrong/degenerate content) |
-| Compact mixed + lr 1e-4 chain | same | 0.60 | behavioral **mode collapse** — every prompt replays `add(1,8)`; chain abandoned |
+| Compact mixed + lr 1e-4 chain | same | 0.60 | behavioral **mode collapse**, every prompt replays `add(1,8)`; chain abandoned |
 
 The decisive comparison is row 1 vs row 2: identical data and
-hyperparameters, only the call spelling changed — and the compact form
+hyperparameters, only the call spelling changed, and the compact form
 is *worse* (0.7729 vs 0.55) and fails every behavioral check. The
 failure mode across all compact runs is replay of memorized training
-pairs (or one collapsed pair) instead of copying the prompt's digits —
+pairs (or one collapsed pair) instead of copying the prompt's digits,
 exactly the replay-not-copying limit that addendum 2's parameter
 accounting predicted for ~76k non-embedding parameters. Lower held-out
 loss does not imply better behavior (the 0.60 chain is the worst
@@ -308,7 +307,7 @@ robustness only, D-0030). The gate retry requires the larger gate model
 levers at d64/2L are exhausted. Backups remain in place (gate not
 passed).
 
-## Addendum 6 — 4L/d128 gate retry: best full-set loss yet (held-out 0.44), still FAIL 0/8; long-schedule divergence found
+## Addendum 6: 4L/d128 gate retry: best full-set loss yet (held-out 0.44), still FAIL 0/8; long-schedule divergence found
 
 Date: 2026-11-29. The D-0030 retry plan was executed: gate model d128/4L
 (4H, ffn 256, ~524k non-embedding parameters, 4.74M total), 100-step
@@ -316,17 +315,17 @@ underfit base (the D-0029 recipe), SFT on the built-in 66-example
 tool-behavior dataset (`--tools`, repeat 8, 528 windows), lr 3e-4,
 warmup 50, clip 1.0, eps 1e-5, seed 7, seq 160, budget 640.
 
-- A 6000-step schedule reached held-out 0.4482 @750 (train 0.46) — the
-  best full-dataset numbers recorded at any smoke scale — then
+- A 6000-step schedule reached held-out 0.4482 @750 (train 0.46), the
+  best full-dataset numbers recorded at any smoke scale, then
   **diverged from both ends**: train 0.44 -> 0.74 -> 5.89 by step 1500
   and held-out up to 1.03+. Divergence struck mid-schedule at lr ≈ 2.7e-4
   despite clip 1.0 + eps 1e-5. New operational hazard: at this size the
-  stable-SFT regime is schedule-bounded — a cosine tail that reaches the
+  stable-SFT regime is schedule-bounded, a cosine tail that reaches the
   floor before ~step 1200 stays clean.
 - A fresh 1000-step schedule (same flags, own cosine tail) completed
   cleanly: **held-out 0.4410, train 0.4134** (still monotone down at the
   end: 0.471 -> 0.453 -> 0.441).
-- Held-out gate on the converted weights: **FAIL 0/8** — malformed calls
+- Held-out gate on the converted weights: **FAIL 0/8**, malformed calls
   (`call has no string name`), wrong tool selection (multiply for "6 plus
   7"), replayed arguments (add(2,3) for "3 times 4"), degenerate no-tool
   answers (`":"` spam ending in a JSON fragment), identity reduced to
@@ -343,21 +342,21 @@ starts from a 100-step base whose language-modeling loss is still ~4.3
 gate-model base on the 40-document synthetic corpus overfits its base
 data (train 0.0738, held-out 2.7965) and its SFT lands WORSE than the
 100-step base (held-out 0.4985 vs 0.4410, gate FAIL 0/8 with heavier
-degeneration — zero calls, letter/JSON-fragment spam), reproducing the
+degeneration, zero calls, letter/JSON-fragment spam), reproducing the
 D-0029 overfit-base finding at the new scale. The synthetic base corpus
 itself (40 documents) is the real ceiling: no base in between underfit
 and overfit exists at this corpus size, so smoke-scale gate attempts are
-closed — a real tool-behavior gate requires a real pretrained base
+closed, a real tool-behavior gate requires a real pretrained base
 (the deferred larger-corpus pretraining), not another smoke variant.
 
-## Addendum 7 — first real-corpus pretraining campaign (99 MB corpus, d128/4L): token budget is the lever, not learning rate; tb2560 exceeds the sandbox cgroup
+## Addendum 7: first real-corpus pretraining campaign (99 MB corpus, d128/4L): token budget is the lever, not learning rate; tb2560 exceeds the sandbox cgroup
 
 Date: 2026-11-30. Follows Addendum 6. Corpus: 5 public sources via HF
 datasets-server (wiki-id 2400, c4-id 2400, fineweb-2 ind_Latn 1200,
 wiki-en 2400, fineweb-edu 1600; id:en = 60:40), 99-104 MB raw, ~9.9k docs
 kept, 10 shards. Trainer: pure-Rust `byva-cli train` (D-0021/D-0022),
 d128/4L/4H/ffn256, seq-len 160, vocab 32768, AdamW, clip 1.0 + eps 1e-5,
-weight-decay 0.01, seed 1. All runs fresh (not resumed — see the
+weight-decay 0.01, seed 1. All runs fresh (not resumed, see the
 schedule-replan hazard below).
 
 ### Results
@@ -366,7 +365,7 @@ schedule-replan hazard below).
 |---|---|---|---|---|
 | #1 | 640 | 3e-4 | 5000 | diverged at ~2250 (9.13 -> 9.88), stopped |
 | #2 | 640 | 2e-4 | 5000 | drift upward after the 8.92 @2000 minimum; final 9.67/9.55; generate degenerate (`didididid`) |
-| #3 | 640 | 1.5e-4 | 5000 | identical drift shape (peak 9.95 @3750); final 9.76/9.72 — the "it is just lr" hypothesis is REFUTED |
+| #3 | 640 | 1.5e-4 | 5000 | identical drift shape (peak 9.95 @3750); final 9.76/9.72, the "it is just lr" hypothesis is REFUTED |
 | (test) | 2560 | 2e-4 | 8 | killed by cgroup OOM at 4.1 GB anon-rss (limit ~4.2 GB) |
 | #4b | **1280** | 2e-4 | 1500 | **first healthy run**: final 9.04/9.08, curve ends DOWN through the cosine tail, RSS stable ~690 MB |
 | #5 | **1280** | 2e-4 | 8000 | **best base**: final train 8.6776 / held-out 8.6344 (10.24M tokens ≈ 51% of corpus); oscillates 8.36-8.78 with no sustained drift |
@@ -397,7 +396,7 @@ schedule-replan hazard below).
    4.74M-param model. Next points worth collecting when resources
    allow: tb1280 at 16k steps (full corpus), and d192/6L at tb1280.
    These points are now curated in `docs/SCALING_DATA.md` (including
-   the completed 16k run: held-out 8.6270 at 20.48M tokens — held-out
+   the completed 16k run: held-out 8.6270 at 20.48M tokens, held-out
    saturates at the d128 capacity, so the next lever is capacity,
    not tokens).
 
@@ -417,7 +416,7 @@ schedule-replan hazard below).
 - Base: run #5 checkpoint (held-out 8.6344). SFT: `--sft-data` with the
   BYVA-owned generated dataset (548 examples, PR #10), repeat 4, 1000
   steps, tb1280, lr 3e-4, seed 7.
-- Loss: final train **3.6754 / held-out 3.5522** — the "SFT outcome
+- Loss: final train **3.6754 / held-out 3.5522**, the "SFT outcome
   follows base loss" pattern holds again: base 9.0 -> SFT 6.21 (earlier
   attempt); base 8.63 -> SFT 3.55. Monotone in base quality, but still
   far from the ~0.44 the synthetic-base chain reaches.
@@ -428,6 +427,6 @@ schedule-replan hazard below).
 - Interpretation: at base held-out ~8.6, SFT learns the response
   statistics (loss 3.55) but not yet the precise emission protocol
   (exact JSON + argument copying) that greedy decode requires. The base
-  is still undertrained — the next lever is more pretraining tokens
+  is still undertrained, the next lever is more pretraining tokens
   (full corpus at 16k+ steps) and/or capacity (d192/6L), per Addendum 7
   findings.

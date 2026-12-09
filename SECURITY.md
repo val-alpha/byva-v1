@@ -22,7 +22,7 @@ promised.
 
 ## Scope and attack surface
 
-The CLI parses **untrusted input files** by design — these are the areas to
+The CLI parses **untrusted input files** by design, these are the areas to
 watch:
 
 - `byva-convert`: `torch.save` (zip + pickle) parser. The pickle subset
@@ -47,7 +47,7 @@ inputs the tool is asked to open.
 - `cargo fuzz` targets (CI-checked for compilation) cover the
   `byva-format` container parser (`parser_tokens`, `stream_parser`), a
   tokenizer round-trip, and the `byva-convert` `torch.save` pickle subset
-  parser plus zip reader (`pickle_parse` — the primary untrusted-input
+  parser plus zip reader (`pickle_parse`, the primary untrusted-input
   surface, since checkpoints are attacker-controlled files).
 - A deterministic adversarial battery (`crates/convert/tests/adversarial_parse.rs`)
   runs in the ordinary `cargo test` gate on stable: truncated length
@@ -57,7 +57,7 @@ inputs the tool is asked to open.
   end of a truncated stream) which is fixed; the battery now pins the
   corrected behavior.
 - **Known limitation, honestly recorded**: full libFuzzer execution
-  (corpus-based mutation runs) has not been executed locally — the
+  (corpus-based mutation runs) has not been executed locally, the
   fuzz targets are compile-checked in CI and complemented by the
   deterministic battery above, but no nightly-toolchain fuzzing session
   has been run yet.

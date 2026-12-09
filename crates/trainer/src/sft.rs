@@ -5,7 +5,7 @@
 //! `<|bos|>|user|>{prompt}|assistant|>{response}<|end|>` using the
 //! tokenizer's control tokens. Loss weights are `1.0` for the response
 //! tokens and the closing `<|end|>`, `0.0` everywhere else, so training
-//! teaches the model to answer and to stop — never to generate prompts.
+//! teaches the model to answer and to stop, never to generate prompts.
 //!
 //! Examples are concatenated into one token stream (GPT-style packing) and
 //! split into non-overlapping `seq_len + 1` windows with the same 90/10
@@ -169,7 +169,7 @@ pub fn load_examples(path: &Path) -> Result<Vec<SftExample>, TrainerError> {
 }
 
 /// The built-in `byva` identity corpus: bilingual (Indonesian + English)
-/// variations of the official identity attribution — model name `byva`,
+/// variations of the official identity attribution: model name `byva`,
 /// creator BYV Dev Unorganization (BYV); the creator's real-world identity
 /// is undisclosed and must never be guessed.
 pub fn identity_examples() -> Vec<SftExample> {
@@ -468,7 +468,7 @@ pub fn render_stream(
 /// `<|bos|>`, never mid-conversation. A window that starts mid-example (a
 /// continuation chunk of a long example) predicts response tokens without
 /// their prompt context (an unpredictable, contradictory target), so its
-/// loss positions are all masked out — supervision stays boundary-clean.
+/// loss positions are all masked out; supervision stays boundary-clean.
 pub fn build_dataset(
     tokenizer: &Tokenizer,
     examples: &[SftExample],

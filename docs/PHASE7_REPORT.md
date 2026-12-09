@@ -1,4 +1,4 @@
-# Phase 7 Report — int8 Quantization and SIMD Decode (D-0019)
+# Phase 7 Report: int8 Quantization and SIMD Decode (D-0019)
 
 Date: 2026-11-28. Branch: `vibe/phase7-opt-15e4a3` (stacked on the merged
 Fase 6 work, `byva/implementation` @ `cbe3127`).
@@ -59,11 +59,11 @@ runs in vector registers (the tied 32,768 x 256 lm_head alone drops from
 
 | Gate | Result |
 |---|---|
-| D-0019 throughput: TINY ≥ 200 tok/s | **PASS** — 779.4 tok/s median (int8+SIMD), ~3.9x above the bar; fp32 alone (181 tok/s) does not meet it |
-| int8 CE delta vs fp32 (threshold 0.05) | **PASS** — CE fp32 0.049713, int8 0.049761, delta 0.000047 on the real Phase 6 SFT weights (`bench_sft.py` d32 smoke-scale checkpoint) |
-| fp32 fixture parity (D-0023) | **PASS** — `from_weights` path unchanged; 28 lib tests + convert→runtime parity green |
-| int8 determinism | **PASS** — bit-identical across sessions/steps (fixed accumulation order per backend) |
-| e2e identity recall via CLI (`--precision int8 --chat`) | **PASS** — both identity prompts decode to the exact byva/BYV sentences, identical to fp32 |
+| D-0019 throughput: TINY ≥ 200 tok/s | **PASS**; 779.4 tok/s median (int8+SIMD), ~3.9x above the bar; fp32 alone (181 tok/s) does not meet it |
+| int8 CE delta vs fp32 (threshold 0.05) | **PASS**; CE fp32 0.049713, int8 0.049761, delta 0.000047 on the real Phase 6 SFT weights (`bench_sft.py` d32 smoke-scale checkpoint) |
+| fp32 fixture parity (D-0023) | **PASS**; `from_weights` path unchanged; 28 lib tests + convert→runtime parity green |
+| int8 determinism | **PASS**; bit-identical across sessions/steps (fixed accumulation order per backend) |
+| e2e identity recall via CLI (`--precision int8 --chat`) | **PASS**; both identity prompts decode to the exact byva/BYV sentences, identical to fp32 |
 
 ## What remains open
 

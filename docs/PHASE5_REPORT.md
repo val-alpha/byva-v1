@@ -1,17 +1,17 @@
-# Phase 5 Report — Rust Inference Runtime
+# Phase 5 Report: Rust Inference Runtime
 
 Date: 2026-11-28. Branch: `vibe/phase5-runtime-15e4a3` (base `byva/implementation`).
 
 ## Scope implemented
 
-- `byva_runtime::weights`: `byva-weights-v1` container loader (D-0023) —
+- `byva_runtime::weights`: `byva-weights-v1` container loader (D-0023),
   little-endian, magic/versioned header embedding the validated `ModelConfig`,
   canonical tensor order matching the PyTorch state dict, checked parsing
   throughout, typed errors for every malformed-input class (bad magic, bad
   version, bad tie flag, truncation, wrong tensor count/order/size,
   non-finite values). No unsafe code; no panics on malformed input.
 - `byva_runtime::model`: scalar fp32 engine for the D-0013 decoder-only
-  architecture — pre-norm blocks, causal multi-head attention (no biases),
+  architecture, pre-norm blocks, causal multi-head attention (no biases),
   exact-erf GELU MLP (no biases), learned absolute positions, tied
   token-embedding/output weights by default. `Session::step` advances one
   token against a preallocated KV cache with no per-token heap allocation;
@@ -31,9 +31,9 @@ Date: 2026-11-28. Branch: `vibe/phase5-runtime-15e4a3` (base `byva/implementatio
 
 | Phase 5 gate item | Status |
 |---|---|
-| Functional tests | PASSED — loader error taxonomy, session determinism, token/context limits, argmax tie behavior |
-| Numerical comparison to training reference | PASSED — committed fixture `runtime_golden_v1.json` (PyTorch fp32 reference, full 32,768 logits): max abs diff **6.985e-10** at tolerance 1e-3; greedy argmax identical (2026-11-28, torch 2.15.0+cpu) |
-| Backend validation | PASSED for the Phase 5 scope — portable scalar fp32 backend exercised by all tests on x86_64; SIMD and int8/int4 backends are Phase 7 work behind the same interface (D-0023) and are explicitly not validated yet |
+| Functional tests | PASSED; loader error taxonomy, session determinism, token/context limits, argmax tie behavior |
+| Numerical comparison to training reference | PASSED; committed fixture `runtime_golden_v1.json` (PyTorch fp32 reference, full 32,768 logits): max abs diff **6.985e-10** at tolerance 1e-3; greedy argmax identical (2026-11-28, torch 2.15.0+cpu) |
+| Backend validation | PASSED for the Phase 5 scope; portable scalar fp32 backend exercised by all tests on x86_64; SIMD and int8/int4 backends are Phase 7 work behind the same interface (D-0023) and are explicitly not validated yet |
 
 Gate note: the Phase 3 T4/SMALL hardware gate remains deferred by recorded
 user decision (Colab skipped; local CPU TINY runs stand in, see
@@ -46,7 +46,7 @@ architecture only.
 See `docs/PERFORMANCE.md` ("Rust runtime decode, fp32 scalar"): TINY scalar
 fp32 single-thread greedy decode **175 tok/s median** (5.70 ms/token), 6.6x
 above the PyTorch proxy. This is a recorded Phase 5 measurement, not a
-D-0019 budget claim — the formal claim waits for the Phase 7 harness.
+D-0019 budget claim, the formal claim waits for the Phase 7 harness.
 
 ## Reproduce
 

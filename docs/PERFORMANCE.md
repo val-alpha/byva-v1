@@ -1,4 +1,4 @@
-# Performance Baseline — CPU Only
+# Performance Baseline: CPU Only
 
 First recorded performance baseline for BYVA tokenizer and format components.
 Numbers are single-session medians from Criterion on this specific machine; treat
@@ -9,7 +9,7 @@ them as relative baselines for regression tracking, not absolute product claims.
 - Date: 2026-11-26
 - Toolchain: stable rustc 1.100.0, criterion 0.7, `bench` profile (optimized)
 - CPU: Intel(R) Xeon(R) 6985P-C @ 2.30GHz, 5 cores visible to the sandbox
-- GPU: none detected — no `nvidia-smi`, no `/dev/dri`, no `/dev/kfd`, no VGA/3D
+- GPU: none detected, no `nvidia-smi`, no `/dev/dri`, no `/dev/kfd`, no VGA/3D
   PCI devices. Per D-0005 a backend is not "supported" until validated on real
   hardware, so no GPU numbers exist yet.
 
@@ -43,11 +43,11 @@ empty merge table.
 
 | Benchmark | Workload | Median | Throughput |
 |---|---|---|---|
-| format_render | 1 turn (~403 tokens out) | 8.8 µs | — |
-| format_render | 8 turns (~2,153 tokens out) | 46.9 µs | — |
+| format_render | 1 turn (~403 tokens out) | 8.8 µs | n/a |
+| format_render | 8 turns (~2,153 tokens out) | 46.9 µs | n/a |
 | format_parse | 1 turn, 403 tokens streamed | 7.3 µs | 55.3 M events/s |
 | format_parse | 8 turns, 2,153 tokens streamed | 52.7 µs | 40.9 M events/s |
-| format_openai | events_to_openai, 8 turns | 2.6 µs | — |
+| format_openai | events_to_openai, 8 turns | 2.6 µs | n/a |
 
 Streaming-parser throughput is per token fed (each push expands tokens to bytes,
 maintains parser state, and emits deltas).
@@ -67,7 +67,7 @@ i.e. the real production table, not the synthetic 8k one.
 
 Notes:
 - Production encode is ~2.8× slower than the 8k table (deeper merge chains to
-  inspect), but produces 240 vs 576 tokens on the same text — the 2.4×
+  inspect), but produces 240 vs 576 tokens on the same text, the 2.4×
   compression is what matters downstream: fewer tokens into the model.
 - Load is a one-time cost per process and stays under 2 ms at production size.
 - Same 576 B bilingual sample as the 8k baseline for direct comparison.
@@ -263,7 +263,7 @@ Gate results (D-0022/K6, honest record):
 
 Gate results (honest record):
 
-- AVX2 axpy slice: **1.16x** over the scalar path on mean step time — a
+- AVX2 axpy slice: **1.16x** over the scalar path on mean step time, a
   real but modest gain; the K6 throughput gate (>= 2x PyTorch) remains
   **FAIL** at **0.13x** (7.6x slower). The remaining gap is dominated by
   memory-bound transfer at these tile sizes, the scalar dot-form
@@ -311,7 +311,7 @@ Gate results (honest record):
 | PyTorch reference (same session) | 0.300 | - |
 
 - Numerical parity vs PyTorch (fresh, 40 steps, FMA tier active):
-  **PASS** — max abs loss diff 3.8e-06 (gate 5e-03), max abs final
+  **PASS**, max abs loss diff 3.8e-06 (gate 5e-03), max abs final
   weight diff 6.5e-05 (gate 1e-03). Both Rust tiers also agree with each
   other to the printed loss precision (final step loss 4.0092).
 - Gate status (honest record): the K6 throughput gate (>= 2x PyTorch)
@@ -746,10 +746,10 @@ so the candidate is closed with data.
   budget; no quality claims are extended beyond the recorded parity and
   held-out results.
 
-## Trainer probe: bf16 probs A/B (D-0022 Path P) — NON-WIN, Path P closed (2026-12-04)
+## Trainer probe: bf16 probs A/B (D-0022 Path P): NON-WIN, Path P closed (2026-12-04)
 
 Experiment executed per `docs/BF16_PROBS_PROPOSAL.md` with the decision rule
-agreed before running (D-0008). Harness: `training/bench_bf16_ab.py` (new) —
+agreed before running (D-0008). Harness: `training/bench_bf16_ab.py` (new),
 same Rust trainer, same synthetic bilingual shards, same seed, arms interleaved
 (A B A B ...), 5 pairs x 40 steps, TINY-parity bench protocol (d256/4L/8h,
 ffn 1024, vocab 32768, seq 128, token-budget 1024, Xeon 6985P-C, 5 cores).
@@ -764,11 +764,11 @@ gradients share one probability definition.
 | B bf16 | 0.8855 | 1.0260 | 3.6030 (identical x5) |
 
 - **Speed: arm B is 7.1% SLOWER p50 (ratio 1.071) and loses in 5/5 interleaved
-  pairs** — consistent direction, far outside pair-to-pair spread, so this is
+  pairs**, consistent direction, far outside pair-to-pair spread, so this is
   not machine noise.
 - Parity (paired, full precision, 11,571,712 params): worst max-abs loss diff
   **4.03e-03** (within the 5e-03 loss gate), worst max-abs final weight diff
-  **4.15e-03** (EXCEEDS the 1e-03 weight gate — recorded per protocol, never
+  **4.15e-03** (EXCEEDS the 1e-03 weight gate, recorded per protocol, never
   silently accepted). Both arms are internally deterministic (bit-identical
   across reruns).
 - **Interpretation (consistent with the Slice-11 roofline finding)**: the
@@ -782,13 +782,12 @@ gradients share one probability definition.
   reproducible. **Path F (fused tied-CE, an architecture change) remains the
   only remaining route toward K6.**
 
-## Trainer probe: fused tied-CE backward A/B (D-0022 Path F1) — NON-WIN, F1 closed (2026-12-04)
+## Trainer probe: fused tied-CE backward A/B (D-0022 Path F1): NON-WIN, F1 closed (2026-12-04)
 
 Path F1 (column-partitioned, cache-resident fused backward,
 `BYVA_TRAIN_FUSED_CE=1`, default OFF) was implemented and measured per the
 decision rule agreed before the experiment in
-`docs/PATH_F_FUSED_CE_PROPOSAL.md`. Harness: `training/bench_fused_ce_ab.py`
-— 5 interleaved A/B pairs x 40 steps, TINY-parity model flags, paired
+`docs/PATH_F_FUSED_CE_PROPOSAL.md`. Harness: `training/bench_fused_ce_ab.py`: 5 interleaved A/B pairs x 40 steps, TINY-parity model flags, paired
 full-precision checkpoint diff (11,571,712 params).
 
 | Arm | p50 ms/step | p95 ms/step | final loss (x5) |
@@ -797,10 +796,10 @@ full-precision checkpoint diff (11,571,712 params).
 | B fused columns | 798.0 | 932.4 | 3.6060 (identical x5) |
 
 - p50 ratio fused/legacy **1.042** (+32.5 ms/step); per-pair mixed
-  (legacy faster 4/5 pairs) — inside the +-15-30% noise band: **no
+  (legacy faster 4/5 pairs), inside the +-15-30% noise band: **no
   measurable win**.
 - Paired parity: worst max-abs loss diff **7.040e-04** (gate 5e-3, PASS);
-  worst max-abs weight diff **1.054e-03** vs gate 1e-3 — **marginal FAIL**
+  worst max-abs weight diff **1.054e-03** vs gate 1e-3, **marginal FAIL**
   (f32 accumulation-order divergence, recorded per protocol, never silently
   accepted). Both arms internally deterministic (bit-identical across
   reruns and across thread counts {1,2,3,5,8,16} per the binding rule from
@@ -850,7 +849,7 @@ its absolute position; the partition only decides which rows a task visits.
   all recorded parity gates (5e-3) are unaffected, and recorded runs were
   always self-consistent on their own machine.
 
-## Trainer GEMM backend: opt-in faer (pure Rust) A/B — WIN, backend adopted opt-in (D-0022, 2026-12-04)
+## Trainer GEMM backend: opt-in faer (pure Rust) A/B: WIN, backend adopted opt-in (D-0022, 2026-12-04)
 
 ### Context
 
@@ -865,7 +864,7 @@ tied-CE GEMM shapes (n=1024, d=256, v=32768, f32, 4-thread cgroup) measured:
 | gtable   | 33.5     | 110                   | +76     |
 | **total**| **107.0**| **246**               | **+139**|
 
-`faer` 0.24 (pure Rust, MIT OR Apache-2.0 — D-0022-safe, no C dependency)
+`faer` 0.24 (pure Rust, MIT OR Apache-2.0, D-0022-safe, no C dependency)
 matched the MKL aggregate in the same micro-bench (106-119 ms across two
 verified runs), so it was integrated as an **optional, flag-gated backend**
 (`byva-autodiff` feature `faer-gemm` + runtime env
@@ -885,7 +884,7 @@ byva-cli). The default build contains none of the faer code.
   faer's internal `Par::rayon` path is deliberately not used on the
   adoption path (its k-splitting is shape/partition dependent).
 - The wgrad form consumes `a^T` as a zero-copy column-major stride view
-  (element `(l, i) = a[o, i, l0 + l]`, column stride `k`) — the exact
+  (element `(l, i) = a[o, i, l0 + l]`, column stride `k`), the exact
   operation where the legacy path materializes a 128 MB transpose and MKL
   pays only a CBLAS flag.
 
@@ -896,7 +895,7 @@ broken kernel path in faer 0.24.4: with `row_stride == ncols` (row-major
 contiguous memory but a generic stride *type*) results are silently wrong,
 and with `row_stride > ncols` the run aborts with heap corruption
 (`malloc(): corrupted top size`). Read-back indexing on the same views is
-correct — the defect is in the kernel dispatch for non-`ContiguousFwd`
+correct, the defect is in the kernel dispatch for non-`ContiguousFwd`
 dst stride types. The backend therefore builds every `dst` through the
 contiguous `from_row_major_slice_mut` API (a row block of a row-major
 buffer IS row-major contiguous, so this costs nothing); strided lhs/rhs
@@ -922,7 +921,7 @@ not mention it; a minimal reproduction lives in the byva brain notes.
   (it changes recorded-run numerics slightly and requires re-running the
   parity gates on the full protocol). `BYVA_TRAIN_GEMM_BACKEND=faer` is the
   supported way to train with the backend today.
-- Honest caveats: sandbox cgroup (4 CPUs, throttled windows) — absolute
+- Honest caveats: sandbox cgroup (4 CPUs, throttled windows), absolute
   numbers are machine-specific, the ratio is the signal; faer compile time
   adds ~40-60 s to a cold `--features faer-gemm` build only.
 
@@ -950,7 +949,7 @@ record and preregistered paths TB1-TB5:
   `batched_wgrad` m>=128 materialize-transpose path (same shape family
   as the gtable deficit). Decomposition preregistered as step 1 of TB1.
 - Even at full torch parity on the block, K6 (>=2x) requires closing the
-  tied-CE non-GEMM bucket (~200-220 ms post-faer) — that is the next
+  tied-CE non-GEMM bucket (~200-220 ms post-faer), that is the next
   front; the block alone is ~15-45 ms of gap after faer.
 
 ### TB3 decomposition addendum (same day, 2026-12-04)

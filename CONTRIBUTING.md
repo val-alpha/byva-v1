@@ -13,7 +13,7 @@ If your change touches something a decision covers, either work within the
 decision or propose a revision in your PR description. New cross-cutting
 behavior should propose a new `D-00xx` entry.
 
-## Truthfulness rule (D-0008) — please read twice
+## Truthfulness rule (D-0008): please read twice
 
 - Reports must distinguish *implemented*, *tested*, and *not-yet-validated*
   work.
@@ -65,7 +65,7 @@ CI runs the same gate. PRs are only merged with CI green.
   reductions.
 - Performance changes must include measured before/after numbers (medians of
   repeated interleaved runs; the reference sandbox shows 15-30% machine
-  noise). Non-wins are valuable — record them in `docs/PERFORMANCE.md`
+  noise). Non-wins are valuable, record them in `docs/PERFORMANCE.md`
   instead of hiding them.
 - Temporary benchmarks (`zz_temp*`) must never be committed.
 

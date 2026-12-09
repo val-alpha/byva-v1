@@ -1,7 +1,7 @@
-# BYVA Model Card — v0.1.0
+# BYVA Model Card: v0.1.0
 
 Status: v0.1.0 tagged release (2026-12-04), model card added 2026-12-07.
-Scope: honest record per D-0008 — everything below is either measured and
+Scope: honest record per D-0008, everything below is either measured and
 cited to its report, or explicitly marked NOT PASSED / NOT RUN. No claim in
 this card comes from a run that has not actually been executed.
 
@@ -12,10 +12,10 @@ this card comes from a run that has not actually been executed.
   positions, tied token-embedding/output weights (D-0013).
 - **Frozen configurations** (D-0013, pinned in `crates/model` and mirrored in
   the Python trainer with cross-checked parameter counts):
-  - **TINY**: d=256, 4 layers, 8 heads, ffn 1024, seq 512 — 11,670,016 params
+  - **TINY**: d=256, 4 layers, 8 heads, ffn 1024, seq 512, 11,670,016 params
     (the CPU/CI smoke configuration; the parity harness uses seq 128, which
     gives 11,571,712 params).
-  - **SMALL**: d=512, 8 layers, 8 heads, ffn 2048, seq 1024 — 42,484,736
+  - **SMALL**: d=512, 8 layers, 8 heads, ffn 2048, seq 1024, 42,484,736
     params (the Colab T4 target; NOT yet trained at scale).
 - **Tokenizer**: deterministic byte-level BPE, 32,768 merges, trained on the
   full local shard corpus (9,962 docs, 97.9 MB) at 5.01 bytes/token; two
@@ -67,7 +67,7 @@ Corpora stay out of Git (D-0007); shards carry per-shard manifests (D-0012).
   PHASE3_REPORT): 2,000 steps, train loss **10.4575 → 8.0682**, val 8.0478
   monotone decreasing; resumed to 2,800 steps (~7.7) with connected loss
   history per D-0014/D-0018.
-- **SFT identity recall** (smoke gate, PHASE6_REPORT): PASSED — 10 curated
+- **SFT identity recall** (smoke gate, PHASE6_REPORT): PASSED, 10 curated
   bilingual identity pairs, train loss 0.0531, held-out 0.0644.
 - **Held-out format/schema/tool-selection evals** (PHASE6_REPORT): tool
   protocol implemented end to end (D-0027) but the held-out gate is

@@ -1,4 +1,4 @@
-# BYVA Native Conversation Format — Version 1
+# BYVA Native Conversation Format: Version 1
 
 BYVA is a token-level message protocol. It is not DSML and is not parsed by scanning decoded text for marker strings. Control markers are dedicated token IDs. User text, web text, dataset text, and tool output are content bytes and must never be promoted into control IDs.
 

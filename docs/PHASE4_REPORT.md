@@ -1,4 +1,4 @@
-# Phase 4 Report — Native Checkpoint Converter
+# Phase 4 Report: Native Checkpoint Converter
 
 Date: 2026-11-28. Branch: `vibe/phase4-converter-15e4a3` (base `byva/implementation`).
 
@@ -8,7 +8,7 @@ Date: 2026-11-28. Branch: `vibe/phase4-converter-15e4a3` (base `byva/implementat
   (`byva-train-checkpoint-v1`/`-v2`, D-0014/D-0018) to the `byva-weights-v1`
   container (D-0023) natively in Rust. No Python dependency at conversion
   time; PyTorch is used only to generate a throwaway local test checkpoint.
-- `convert::zip`: stored-method zip reader — EOCD scan, central directory
+- `convert::zip`: stored-method zip reader, EOCD scan, central directory
   parse with zip64 extra/EOCD64 fallback when the 32-bit sentinels are set,
   local-header entry extraction, stem-suffix entry lookup. Any compression
   method other than stored is a typed error.
@@ -28,7 +28,7 @@ Date: 2026-11-28. Branch: `vibe/phase4-converter-15e4a3` (base `byva/implementat
   accepted: v1/v2 only; `step`; config dict → validated `ModelConfig`; model
   state dict → ordered `(name, TensorData)` with `_metadata` skipped and
   storage-extent validation). v1 with scaler state is rejected (D-0018).
-- `convert::converter`: `checkpoint_to_weights` — model names must match the
+- `convert::converter`: `checkpoint_to_weights`, model names must match the
   canonical layout implied by the config exactly (`UnknownModelTensor` /
   `MissingModelTensor`), fp32 storages only (`TensorDType`), element counts
   must equal the layout (`TensorShape`), all values finite
@@ -50,7 +50,7 @@ Date: 2026-11-28. Branch: `vibe/phase4-converter-15e4a3` (base `byva/implementat
 | Reload | PASSED | `byva-cli convert` re-reads the written file with `Weights::from_path` and byte-compares against the serialized image (mismatch is a hard error). Unit tests additionally round-trip `from_tensors → to_bytes → from_bytes` and compare every tensor slice. |
 | Metadata/tensor integrity | PASSED | Config re-validated through `ModelConfig::validate` (vocab range, positive dims, head divisibility); tensor names must exactly match the canonical layout (unknown → `UnknownModelTensor`, missing → `MissingModelTensor`); fp32-only storages; per-tensor element counts equal layout expectations; non-finite values rejected; storage byte lengths checked against declared numel both at resolve time and after rebuild. |
 | Real-torch end-to-end generate | PASSED | `byva-cli generate --weights <converted> --tokenizer artifacts/tokenizer/byva-tokenizer-v1.json` decoded greedily through the production tokenizer (output is gibberish as expected for a 5-step model; the point is the weight path, not the text). |
-| Synthetic pipeline tests (CI) | PASSED | `crates/convert/tests/pipeline.rs` builds complete PyTorch-format checkpoints (zip + protocol-2 pickle, OrderedDict + `_metadata` BUILD, `_rebuild_tensor_v2` + `BINPERSID` storages) in Rust — no binary fixtures committed (D-0007) — and covers: v2 full pipeline (convert → reload → forward pass through `InferenceModel`), v1 without scaler, v1+scaler rejection, unknown format, unknown/missing tensor names, non-fp32 storage, non-finite values, short storage, truncated zip, non-mapping payload. |
+| Synthetic pipeline tests (CI) | PASSED | `crates/convert/tests/pipeline.rs` builds complete PyTorch-format checkpoints (zip + protocol-2 pickle, OrderedDict + `_metadata` BUILD, `_rebuild_tensor_v2` + `BINPERSID` storages) in Rust; no binary fixtures committed (D-0007); and covers: v2 full pipeline (convert → reload → forward pass through `InferenceModel`), v1 without scaler, v1+scaler rejection, unknown format, unknown/missing tensor names, non-fp32 storage, non-finite values, short storage, truncated zip, non-mapping payload. |
 | Formatting / check / clippy / tests / docs | PASSED | `cargo fmt --all -- --check`; `cargo check --workspace --all-targets`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace --all-targets` (15 suites, 0 failures; convert: 12 lib + 11 integration); `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`; `cargo check --manifest-path fuzz/Cargo.toml`; `python3 -m unittest discover -s training/tests` (31 tests OK). |
 
 ## Notes
