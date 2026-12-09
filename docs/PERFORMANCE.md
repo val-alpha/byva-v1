@@ -4,6 +4,29 @@ First recorded performance baseline for BYVA tokenizer and format components.
 Numbers are single-session medians from Criterion on this specific machine; treat
 them as relative baselines for regression tracking, not absolute product claims.
 
+## Claims vs measured results
+
+Everything in this file is a **measured result**: it was produced by a run
+recorded here or in a linked report, with its environment (date, toolchain,
+CPU, cores) written down. The following separation applies across the whole
+repository and this file is the reference for it:
+
+- A **measured result** is a number backed by a recorded run (Criterion
+  output, benchmark JSON, console log in `training/research/`, or a phase
+  report). It is always reproducible from the stated environment.
+- A **target** (for example the D-0019 decode budgets, or the K6 throughput
+  goal) is a goal written before measurement. Targets are labeled as targets
+  wherever they appear.
+- A **claim** is the statement that a target was met. A claim is only
+  legitimate when it cites the measured result that backs it, in this file or
+  a linked report. The D-0019 TINY budget, for example, is claimed met by the
+  runtime below because the int8 + AVX2 measurement backs it.
+- **Proposals** (`PATH_F_FUSED_CE_PROPOSAL.md`, `BF16_PROBS_PROPOSAL.md`,
+  `PROPOSAL_RUST_TRAINING.md`) contain hypotheses and plans. Their numbers,
+  when present, are expectations or preregistered gates, never results.
+- **Non-wins are recorded as non-wins** (D-0008). A failed gate or a lost A/B
+  arm is kept in the record with its numbers, not silently dropped.
+
 ## Environment of the recorded run
 
 - Date: 2026-11-26

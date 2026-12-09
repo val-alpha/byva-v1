@@ -8,7 +8,7 @@
 
 BYVA is an experimental language model project built from random initialization, with a native Rust inference runtime and a versioned conversation/token format.
 
-> Project status: **v0.1.0 tagged release** (2026-12-04). End-to-end stack, deterministic BPE 32k tokenizer, pure-Rust trainer (`ne2410`, parity-gated vs PyTorch), native inference runtime (decode 180 tok/s single-thread fp32), `byva-convert` (torch.save checkpoints parsed without Python), and `byva-cli`. Pretraining campaigns are recorded honestly in `docs/PHASE6_REPORT.md`; known failures (K6 trainer throughput, tool-call emergence at tested scale) are recorded as failures per D-0008. See [CHANGELOG.md](CHANGELOG.md), the [v0.1.0 release notes](docs/RELEASE_NOTES_v0.1.0.md), and the [model card](docs/MODEL_CARD.md) (honest measured results, known failures, and limitations per D-0008).
+> Project status: **v0.1.0 tagged release** (2026-12-04). End-to-end stack, deterministic BPE 32k tokenizer, pure-Rust trainer (`ne2410`, parity-gated vs PyTorch, its measured K6 throughput FAIL is recorded honestly), native inference runtime (decode measured at 179.9-182.2 tok/s single-thread fp32 and 769.6-787.7 tok/s with int8 + AVX2/FMA widening, so the D-0019 TINY budget of >= 200 tok/s is claimed met by the runtime, see [docs/PERFORMANCE.md](docs/PERFORMANCE.md)), `byva-convert` (torch.save checkpoints parsed without Python), and `byva-cli`. Pretraining campaigns are recorded honestly in `docs/PHASE6_REPORT.md`; known failures (K6 trainer throughput, tool-call emergence at tested scale) are recorded as failures per D-0008. See [CHANGELOG.md](CHANGELOG.md), the [v0.1.0 release notes](docs/RELEASE_NOTES_v0.1.0.md), and the [model card](docs/MODEL_CARD.md) (honest measured results, known failures, and limitations per D-0008). New here? Start with the [onboarding guide](docs/ONBOARDING.md) and the [docs index](docs/README.md).
 
 ## Inspiration
 
@@ -40,7 +40,7 @@ This project carries that spirit into engineering: build the thing from scratch,
 | byva-trainer | `ne2410` pretraining/SFT trainer (D-0022) |
 | byva-cli | User-facing command-line interface |
 
-Training utilities will live under training/ and are not part of the Rust inference runtime.
+Training utilities live under training/ (the PyTorch-based trainer, opt-in hybrid Rust optimizer kernels, benchmark harnesses, and research notes) and are not part of the Rust inference runtime. The three standardized training tracks (`pytorch`, `ne2410-hybrid-pytorch`, `ne2410-native`, D-0033) are documented in [docs/TRAINING_METHODS.md](docs/TRAINING_METHODS.md).
 
 ## Development
 
@@ -56,10 +56,10 @@ cargo doc --workspace --no-deps
 
 ## Hardware and training
 
-The initial training target is a Colab NVIDIA T4 (16 GB) using FP16 and gradient accumulation. CUDA, Vulkan, Metal, and CPU support will be added and validated in later phases. A backend is not considered supported merely because its feature flag or dependency exists.
+Training campaigns recorded so far ran on CPU and are reported honestly in [docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md). A Colab NVIDIA T4 (16 GB) with FP16 and gradient accumulation remains the scaled-training target (Phase 8 in [docs/PHASES.md](docs/PHASES.md)). CUDA, Vulkan, Metal, and CPU support will be added and validated in later phases. A backend is not considered supported merely because its feature flag or dependency exists.
 
 Training methods and their standardized names (`pytorch`, `ne2410-hybrid-pytorch`, `ne2410-native`, D-0033) are documented in [docs/TRAINING_METHODS.md](docs/TRAINING_METHODS.md), including the status of each track: the default stays torch AdamW and the hybrid track remains EXPERIMENT ONLY.
 
 ## Phase tracking
 
-Implementation proceeds through gated phases. Completion reports distinguish code added, tests actually run, and work that remains. See docs/DECISIONS.md for initial engineering decisions.
+Implementation proceeds through gated phases (the gate table is in [docs/PHASES.md](docs/PHASES.md)). Completion reports distinguish code added, tests actually run, and work that remains. See [docs/DECISIONS.md](docs/DECISIONS.md) for engineering decisions and [docs/README.md](docs/README.md) for the full documentation index.
