@@ -58,6 +58,8 @@ cargo doc --workspace --no-deps
 
 The initial training target is a Colab NVIDIA T4 (16 GB) using FP16 and gradient accumulation. CUDA, Vulkan, Metal, and CPU support will be added and validated in later phases. A backend is not considered supported merely because its feature flag or dependency exists.
 
+Training methods and their standardized names (`pytorch`, `ne2410-hybrid-pytorch`, `ne2410-native`, D-0033) are documented in [docs/TRAINING_METHODS.md](docs/TRAINING_METHODS.md), including the status of each track: the default stays torch AdamW and the hybrid track remains EXPERIMENT ONLY.
+
 ## Phase tracking
 
 Implementation proceeds through gated phases. Completion reports distinguish code added, tests actually run, and work that remains. See docs/DECISIONS.md for initial engineering decisions.
