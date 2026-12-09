@@ -1,7 +1,7 @@
-# Proposal: Transformer Block Audit — corrected step decomposition and
+# Proposal: Transformer Block Audit: corrected step decomposition and
 # preregistered optimization paths (TB1–TB5)
 
-Status: **AUDIT EXECUTED (2026-12-04) — proposals open, nothing adopted.**
+Status: **AUDIT EXECUTED (2026-12-04), proposals open, nothing adopted.**
 This document records a measurement-only audit of the ne2410 trainer's
 transformer block versus PyTorch 2.15.0+cpu (MKL) on the TINY protocol
 shapes (rows=1024, d=256, 4 layers, 8 heads, head_dim=32, ffn=1024,
@@ -31,7 +31,7 @@ Three independent measurement layers, no repo code modified:
    backend legacy: **p50 ≈ 751 ms/step** (2026-12-04, clean throttle
    window, delta 3 ms). Consistency check: 751 − ~140 (measured faer
    saving on the three tied-CE GEMMs) ≈ 611 ≈ 616.8 ms/step measured by
-   the faer A/B (`training/bench_gemm_backend_ab.py`) — the decomposition
+   the faer A/B (`training/bench_gemm_backend_ab.py`), the decomposition
    below is arithmetically consistent with the adopted faer record.
 
 Caveat recorded up front: this sandbox has a 4-CPU cgroup quota with
@@ -40,7 +40,7 @@ background throttling; cross-run variance on absolute numbers is
 repeated runs (backward slope, component ratios, e2e anchors), not on
 single noisy runs.
 
-## Result 1 — corrected decomposition (overturns the earlier "+400–450 ms
+## Result 1: corrected decomposition (overturns the earlier "+400–450 ms
 transformer block" estimate)
 
 The prior decomposition (step ≈ 806 ms; tied-CE GEMMs ≈ 246 ms; AdamW
@@ -64,7 +64,7 @@ opt-in the block gap shrinks to roughly 15–45 ms/step while the CE
 intercept retains ~200–220 ms. The earlier "~550 ms block" figure was a
 subtraction artifact, recorded here as corrected.
 
-## Result 2 — component-level comparison (standalone, same methodology both sides)
+## Result 2: component-level comparison (standalone, same methodology both sides)
 
 Rust numbers are medians over two runs; torch from one clean run.
 
@@ -75,7 +75,7 @@ Rust numbers are medians over two runs; torch from one clean run.
 | ffn in (1024x1024x256)             | 4.2–4.8  | 1.7       | 5.4–6.3  | 1.9–3.5   |
 | **ffn out (1024x256x1024)**        | 3.5–5.2  | 0.84      | **14.4–16.2** | **1.8–2.0** |
 | attn core manual (64x128x32)       | 3.7–4.3  | 1.9–2.0   | 5.2–6.4  | 3.5–4.0   |
-| attn SDPA fused (torch only)       | —        | 0.55–0.90 | —        | 1.5–2.1   |
+| attn SDPA fused (torch only)       | n/a | 0.55–0.90 | n/a | 1.5–2.1   |
 | layer_norm (1024x256)              | 0.66–0.69| 0.034     | 1.05–1.07| 0.083     |
 | gelu exact (1024x1024)             | 2.3–4.9  | 0.87–0.98 | 1.1–1.5  | 1.2–1.5   |
 | embed gather (32768x256, 1024 ids) | 2.9–11.2 | 0.02–0.04 | 1.6–2.6  | 3.0       |
@@ -96,9 +96,9 @@ Reading notes (recorded to prevent over-claiming):
   materialize-transpose-then-nn fast path (the same shape family as the
   tied-CE gtable deficit MKL avoids with a CBLAS transpose flag); the
   dgrad twin (n=1024 nn with a 4 MB output) is the other suspect.
-  Decomposition is preregistered as step 1 of TB1 below — not assumed.
+  Decomposition is preregistered as step 1 of TB1 below, not assumed.
 - Torch's fused SDPA roughly halves attention-core cost versus the
-  explicit composition (0.9/2.1 vs 1.9/3.5) — an algorithmic option, not
+  explicit composition (0.9/2.1 vs 1.9/3.5), an algorithmic option, not
   just kernel speed.
 - LayerNorm is ~12–20x slower than torch per call but small in absolute
   step share (~8–14 ms/step over 8 calls).
@@ -110,29 +110,29 @@ full trainer, parity gates loss 5e-3 / weight 1e-3 over 11,571,712 params,
 **WIN = >=10% full-step p50 improvement AND parity PASS**; non-win closes
 the path honestly and the flag ships default-OFF or not at all.
 
-- **TB1 — ffn_out backward fix.** Step 1: decompose dgrad vs wgrad with a
+- **TB1, ffn_out backward fix.** Step 1: decompose dgrad vs wgrad with a
   standalone bench (two isolated GEMM shapes). Step 2: fix the dominant
-  half — candidates: extend the already-tested faer wgrad/dgrad dispatch
+  half, candidates: extend the already-tested faer wgrad/dgrad dispatch
   (zero-copy strided lhs via `from_column_major_slice_with_stride`) to
   the dense-shape call sites, or a strided no-materialize wgrad kernel.
-  Expected headroom: ~30–40 ms/step (~5–6%) — **likely below the 10%
+  Expected headroom: ~30–40 ms/step (~5–6%), **likely below the 10%
   gate alone**; preregistered as a candidate to combine with TB2/TB3.
-- **TB2 — faer for block dense GEMMs** (extend dispatch beyond the three
+- **TB2, faer for block dense GEMMs** (extend dispatch beyond the three
   tied-CE call sites to qkv/out/ffn shapes). Expected headroom ~20–30
   ms/step; same combination caveat.
-- **TB3 — tied-CE non-GEMM path.** Largest bucket after faer (~200–220
+- **TB3, tied-CE non-GEMM path.** Largest bucket after faer (~200–220
   ms intercept). Step 1: decomposition bench (per-row softmax loop,
   h_scaled construction, target scatter, embedding gather). Then propose
   specific kernels with the same A/B gate. Highest expected value.
-- **TB4 — loader/bookkeeping bucket (~80 ms).** Identification first
+- **TB4, loader/bookkeeping bucket (~80 ms).** Identification first
   (per-step shard decode? tape allocation? checkpoint bookkeeping?);
   no kernel work before the bucket is attributed.
-- **TB5 — LayerNorm kernel.** Small absolute win; only worth it after
+- **TB5, LayerNorm kernel.** Small absolute win; only worth it after
   TB1–TB3 land or as a rider on another branch.
 
 Combined honest expectation: even if TB1+TB2 reach torch parity on the
 block (~25 ms) and TB3 halves the CE intercept, the full step moves
-~751 → ~560–600 ms (legacy basis) — meaningful, but **K6 (>=2x vs
+~751 → ~560–600 ms (legacy basis), meaningful, but **K6 (>=2x vs
 PyTorch) remains FAIL** until the CE bucket is closed; that is the
 correct next front, not the block alone.
 
@@ -152,11 +152,11 @@ windows, delta 9 ms):
 
 Subtracting the in-graph GEMM times isolates the non-GEMM work post-faer:
 
-- **Forward softmax statistics sweep: ~75–90 ms/step** — the largest
+- **Forward softmax statistics sweep: ~75–90 ms/step**, the largest
   non-GEMM item (max scan pass, then exp+sum pass over the 128 MB
   probability cache; 33.5M exp evaluations).
-- Backward glue (scale/shift + h_scaled + scatter): ~12 ms — minor.
-- Embedding gather + scatter: ~5–13 ms — minor.
+- Backward glue (scale/shift + h_scaled + scatter): ~12 ms, minor.
+- Embedding gather + scatter: ~5–13 ms, minor.
 
 Source inspection (`softmax_avx2::softmax_row`): the sweep is already
 fully vectorized (AVX2 max scan, Cody-Waite degree-5 `exp8`, f64
@@ -164,7 +164,7 @@ lane-tree sum), so the headroom is structural, not missing SIMD: the
 two-pass structure (max scan, then exp+sum) reads the 128 MB cache
 twice, and the per-element f64 widening adds fixed cost. PyTorch's
 softmax+loss on the same element count measures ~21 ms (recorded in a
-heavily-throttled window — the clean-window number is likely faster
+heavily-throttled window, the clean-window number is likely faster
 still; caveat recorded, direction favors torch), i.e. ~3.5–4x faster
 than our sweep on identical exp count.
 
@@ -172,19 +172,19 @@ than our sweep on identical exp count.
 fuse max+exp+sum into a single pass over the cache (online max-rescale,
 fixed-width lane partials, deterministic per-row order preserved), plus
 a reviewed sum strategy. Expected recovery: ~50–60 ms/step (~8–10% of
-the faer step) — **borderline against the 10% gate alone**.
+the faer step), **borderline against the 10% gate alone**.
 
 **Preregistered bundle option:** TB1 (ffn_out backward fix, ~30–40 ms)
 + TB2 (faer for block dense GEMMs, ~20–30 ms) + revised TB3 (~50–60 ms)
 as ONE A/B on one branch, decision rule unchanged (>=10% full-step p50
 + parity 5e-3/1e-3). Combined expected recovery ~100–130 ms/step
-(~16–21% of the faer step) — the bundle is the honest way to clear the
+(~16–21% of the faer step), the bundle is the honest way to clear the
 gate; individual paths remain closable if the bundle wins but a member
 measurably regresses parity or speed.
 
 ## Artifacts (sandbox /tmp, values recorded above survive)
 
-- `/tmp/block_audit/` — bench crate (`src/main.rs`), results
+- `/tmp/block_audit/`, bench crate (`src/main.rs`), results
   (`result_stage0a.txt`, `result_stage0a_run2.txt`, `result_run3.txt`,
   `result_run4.txt`, `result_components_run2.txt`, `result_ce_legacy.txt`,
   `result_ce_faer.txt`), `profile_torch_block.py`,
@@ -447,11 +447,11 @@ remain open, below the single-path gate. K6 (>= 2x PyTorch) unchanged.
 
 ## TB6 + CE-NNFORM identification record and preregistration (2026-12-07)
 
-Status: **IDENTIFICATION EXECUTED (REA), kernels NOT yet built — this section
+Status: **IDENTIFICATION EXECUTED (REA), kernels NOT yet built, this section
 is the preregistration, written BEFORE any A/B measurement of the
 treatment.** Decisions referenced: D-0008 (preregistration before
 measurement; honest non-wins), D-0022 Rev 2. Precedents honored: Path F1
-(fused tied-CE backward) closed NON-WIN 2026-12-04 — this record does NOT
+(fused tied-CE backward) closed NON-WIN 2026-12-04, this record does NOT
 re-open it; TB4 discipline "identification first; no kernel work before the
 bucket is attributed" applied to TB6.
 
@@ -489,26 +489,26 @@ range across windows/runs.
 
 Oracles (measured, same instrument): the two prototypes below are
 **bit-identical (max abs diff 0.000e0)** to `batched_nt` / `batched_wgrad`
-outputs at the production shape — same per-element contraction order,
+outputs at the production shape, same per-element contraction order,
 output-partitioned parallelism only.
 
-### Disposition 1 — TB6 (cache-blocked 2-pass softmax): CLOSED at identification
+### Disposition 1: TB6 (cache-blocked 2-pass softmax): CLOSED at identification
 
 The interleave prototype (nt block computed, then softmax swept while the
 block is cache-hot) measured 98-108 ms vs 99 ms for the separate
-nt + softmax sequence — no headroom. The sweep is exp-throughput bound
+nt + softmax sequence, no headroom. The sweep is exp-throughput bound
 (~40 ms for 256 MB r/w traffic), not cache-bound; the pytorch#64726
 cache-block lever targets non-inner-dim softmaxes, which ours is not. Per
 the TB4 discipline, **no TB6 kernel work is justified by the evidence**;
 TB3's in-tree ilp4 variant remains the only (opt-in, non-win) softmax
 alternative. K6 impact: none.
 
-### Disposition 2 — CE-NNFORM (preregistered candidate, supersedes the
+### Disposition 2: CE-NNFORM (preregistered candidate, supersedes the
 ### packed-panel CEBWD idea)
 
 Measured fact behind the design: at the production shape the nn form runs
 17.2 GFLOP in ~30-36 ms (faer) while the wgrad form spends 66-112 ms on
-the same FLOPs — the deficit is the strided lhs of the big `probs`
+the same FLOPs, the deficit is the strided lhs of the big `probs`
 operand. Both CE GEMMs have an **exact layout-equivalent nn formulation**
 whose dst IS the production row-major buffer:
 
@@ -519,7 +519,7 @@ whose dst IS the production row-major buffer:
 
 Micro-bench: ntT 35.3-35.5 ms (vs 56-59), nnT 55.3-77 ms (vs 66-112);
 both bit-identical to the current kernels (oracle 0.000e0). Expected
-recovery ~40-60 ms/step (~7-10% of the 582 ms step) — **borderline against
+recovery ~40-60 ms/step (~7-10% of the 582 ms step), **borderline against
 the 10% gate; the A/B decides, not the micro-bench.**
 
 Preregistration (agreed before implementation and A/B):
@@ -543,7 +543,7 @@ Preregistration (agreed before implementation and A/B):
   < 10% -> honest non-win, flag stays opt-in-off; (3) parity FAIL -> stop,
   revert, record the rounding source.
 
-### Disposition 3 — default-flip (separate A/B, preregistered)
+### Disposition 3: default-flip (separate A/B, preregistered)
 
 `BYVA_TRAIN_GEMM_BACKEND=faer`, `BYVA_TRAIN_GRAPH_ARENA=1`,
 `BYVA_TRAIN_LN_AVX2=1` become defaults ON (env `=0` keeps the old default

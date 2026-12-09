@@ -75,7 +75,7 @@ COLORS_EN = [
     "orange", "purple", "brown", "pink", "gray", "gold",
 ]
 
-# (word_id, sentence_id, word_en, sentence_en) — all sentences written
+# (word_id, sentence_id, word_en, sentence_en): all sentences written
 # for byva.
 WORD_SENTENCES: list[tuple[str, str, str, str]] = [
     ("kucing", "Kucing itu tidur di atas sofa.", "cat", "The cat is sleeping on the sofa."),
@@ -100,7 +100,7 @@ WORD_SENTENCES: list[tuple[str, str, str, str]] = [
     ("kunci", "Kunci itu tertinggal di pintu.", "key", "The key was left at the door."),
 ]
 
-# (word_id, word_en) — dictionary entries; consecutive entries are
+# (word_id, word_en): dictionary entries; consecutive entries are
 # chained in followup_translation.
 DICTIONARY: list[tuple[str, str]] = [
     (word_id, word_en)

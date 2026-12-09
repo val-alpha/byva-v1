@@ -8,13 +8,13 @@
 
 BYVA is an experimental language model project built from random initialization, with a native Rust inference runtime and a versioned conversation/token format.
 
-> Project status: **v0.1.0 tagged release** (2026-12-04). End-to-end stack — deterministic BPE 32k tokenizer, pure-Rust trainer (`ne2410`, parity-gated vs PyTorch), native inference runtime (decode 180 tok/s single-thread fp32), `byva-convert` (torch.save checkpoints parsed without Python), and `byva-cli`. Pretraining campaigns are recorded honestly in `docs/PHASE6_REPORT.md`; known failures (K6 trainer throughput, tool-call emergence at tested scale) are recorded as failures per D-0008. See [CHANGELOG.md](CHANGELOG.md), the [v0.1.0 release notes](docs/RELEASE_NOTES_v0.1.0.md), and the [model card](docs/MODEL_CARD.md) (honest measured results, known failures, and limitations per D-0008).
+> Project status: **v0.1.0 tagged release** (2026-12-04). End-to-end stack, deterministic BPE 32k tokenizer, pure-Rust trainer (`ne2410`, parity-gated vs PyTorch), native inference runtime (decode 180 tok/s single-thread fp32), `byva-convert` (torch.save checkpoints parsed without Python), and `byva-cli`. Pretraining campaigns are recorded honestly in `docs/PHASE6_REPORT.md`; known failures (K6 trainer throughput, tool-call emergence at tested scale) are recorded as failures per D-0008. See [CHANGELOG.md](CHANGELOG.md), the [v0.1.0 release notes](docs/RELEASE_NOTES_v0.1.0.md), and the [model card](docs/MODEL_CARD.md) (honest measured results, known failures, and limitations per D-0008).
 
 ## Inspiration
 
-BYVA (byv) was created by [@val-alpha](https://github.com/val-alpha) and draws its inspiration from two songs from *La La Land* (2016): **"Mia & Sebastian's Theme"** and **"City of Stars"**. Both are about dreams and the future — chasing something you believe in before anyone else sees it, and paying for that dream with patience, persistence, and a little recklessness.
+BYVA (byv) was created by [@val-alpha](https://github.com/val-alpha) and draws its inspiration from two songs from *La La Land* (2016): **"Mia & Sebastian's Theme"** and **"City of Stars"**. Both are about dreams and the future, chasing something you believe in before anyone else sees it, and paying for that dream with patience, persistence, and a little recklessness.
 
-This project carries that spirit into engineering: build the thing from scratch, from random initialization, step by gated step, even when the target feels far away — the way Sebastian keeps playing, and the way "City of Stars" asks whether the dream is worth it and answers by singing anyway.
+This project carries that spirit into engineering: build the thing from scratch, from random initialization, step by gated step, even when the target feels far away, the way Sebastian keeps playing, and the way "City of Stars" asks whether the dream is worth it and answers by singing anyway.
 
 ## Project constraints
 

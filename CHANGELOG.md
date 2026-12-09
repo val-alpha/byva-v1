@@ -126,15 +126,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `training/bench_gemm_backend_ab.py` harness and a documented faer 0.24.4
   strided-dst kernel hazard (wrong results/heap corruption) with the
   view-construction contract that avoids it.
-- `docs/PROPOSAL_RUST_TRAINING.md` — new "Prior art for the other components"
+- `docs/PROPOSAL_RUST_TRAINING.md`, new "Prior art for the other components"
   section (2026-12-04 web survey): records published prior art for K2
   (tied-logit-free CE: mgmalek 2023, Liger-Kernel arXiv:2410.10989, Apple CCE
   arXiv:2411.09009), K4 (token-budget batching / sequence packing, e.g.
   arXiv:2107.02027 and production frameworks), K1 (compiled-step direction),
   and cross-thread determinism (Megatron deterministic mode, RepDL
-  arXiv:2510.09180) — ne2410 stays an independent implementation with cited
+  arXiv:2510.09180), ne2410 stays an independent implementation with cited
   prior art, not a novelty claim.
-- `training/research/hybrid_adamw/` — exploratory reference material for a
+- `training/research/hybrid_adamw/`, exploratory reference material for a
   hybrid training step: a dependency-free Rust AdamW cdylib
   (`adamw_rust.rs`) updating torch tensor memory in-place (zero-copy via
   ctypes) while PyTorch+MKL keeps the GEMM/autograd/CE parts, plus the
@@ -146,19 +146,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `BYVA_TRAIN_FUSED_CE=1` experiment flag (default OFF): routes the tied-CE
   f32 backward through the column-partitioned, cache-resident fused kernel
   (`fused_ce_backward`, bit-identical across thread counts per the binding
-  determinism rule), plus `training/bench_fused_ce_ab.py` — an interleaved
+  determinism rule), plus `training/bench_fused_ce_ab.py`, an interleaved
   A/B harness (legacy vs fused, paired numeric checkpoint comparison with
   the parity gates) implementing the `docs/PATH_F_FUSED_CE_PROPOSAL.md`
   protocol. Measured NON-WIN (p50 ratio 1.042, parity weight gate marginal
   miss 1.054e-3 vs 1e-3): Path F1 closed, flag stays default-OFF.
-- `docs/PATH_F_FUSED_CE_PROPOSAL.md` — design + experiment plan for the fused
+- `docs/PATH_F_FUSED_CE_PROPOSAL.md`, design + experiment plan for the fused
   tied-CE backward (column-partitioned, cache-resident; variants F1/F2/F3,
   binding determinism requirements, and a decision rule agreed before
   running). Path F is the only remaining route toward the K6 throughput gate
   after the bf16 probs non-win.
 - `BYVA_TRAIN_BF16_PROBS=1` experiment flag (default OFF): stores the tied-CE
   probability cache as bf16 with inline widening in the GEMM kernels, plus
-  `training/bench_bf16_ab.py` — an interleaved A/B harness (f32 vs bf16,
+  `training/bench_bf16_ab.py`, an interleaved A/B harness (f32 vs bf16,
   paired numeric checkpoint comparison) implementing the
   `docs/BF16_PROBS_PROPOSAL.md` protocol.
 - `BYVA_TRAIN_THREADS=N` override for the trainer's parallel partition width
@@ -186,7 +186,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.1.0] - 2026-12-04
 
 First tagged release of **byva-v1**: a from-scratch, bilingual (Indonesian +
-English) small language model with a 100% Rust production stack — tokenizer,
+English) small language model with a 100% Rust production stack, tokenizer,
 training, inference runtime, and checkpoint tooling, with no Python/PyTorch
 dependency on the production path (D-0022). Every number below is a measured
 record (`docs/PERFORMANCE.md`, `docs/PHASE*_REPORT.md`); known failures are
@@ -200,7 +200,7 @@ recorded as failures, not claims (D-0008).
   trainer OOMs); production artifact committed with a training manifest
   (5.01 bytes/token on its own corpus).
 - **Training method `ne2410`** (D-0022, user-named): pure-Rust trainer built on
-  `byva-tensor`, `byva-autodiff`, `byva-data`, `byva-trainer` — compiled static
+  `byva-tensor`, `byva-autodiff`, `byva-data`, `byva-trainer`, compiled static
   step program, fused tied-logit-free cross-entropy (logits never
   materialized), constant-FLOPs token-budget batching, AdamW default with
   decoupled weight decay and global-norm clipping; deterministic resume
@@ -247,7 +247,7 @@ recorded as failures, not claims (D-0008).
   non-fused tied-CE design (128 MB cached probabilities) and is documented
   as closed for register-tile restructuring (eleventh slice).
 - Tool-call / identity behavior does not yet emerge at tested training scale
-  (gate8 2/8 vacuous, effectively 0/8) — recorded, not claimed otherwise.
+  (gate8 2/8 vacuous, effectively 0/8), recorded, not claimed otherwise.
 - GPU backend (wgpu/cudarc) is provisional per D-0005: compiled-in and
   runtime-detected only; no recorded validated GPU run yet.
 - gtable tall-m results depend on thread count (bit-stable per thread count;

@@ -1,4 +1,4 @@
-# Scaling data — byva-v1 pretraining & SFT campaign
+# Scaling data: byva-v1 pretraining & SFT campaign
 
 Date: 2026-12-01. Curated material for the scaling-law section of the
 future paper (paper writing itself is deferred by decision; this file
@@ -12,7 +12,7 @@ corpus (see Addendum 7 composition), no error bars, and heterogeneous
 trainers across the capacity axis (pure-Rust `byva-cli` vs the early
 PyTorch trainer). Treat as descriptive trends, not fitted laws.
 
-## Axis 1 — tokens & schedule at fixed capacity (d128/4L/4H/ffn256)
+## Axis 1: tokens & schedule at fixed capacity (d128/4L/4H/ffn256)
 
 Fixed: 4,741,376 params, vocab 32,768, seq-len 160, AdamW, clip 1.0,
 eps 1e-5, weight-decay 0.01, seed 1, pure-Rust trainer (D-0021/D-0022).
@@ -21,10 +21,10 @@ tokenizer's 5.01 bytes/token).
 
 | Run | token_budget | lr | steps | tokens seen | final train | final held-out | outcome |
 |---|---|---|---|---|---|---|---|
-| #1 | 640 | 3e-4 | 5000 | 3.2 M | — | — | diverged @~2250 (9.13 → 9.88), stopped |
+| #1 | 640 | 3e-4 | 5000 | 3.2 M | n/a | n/a | diverged @~2250 (9.13 → 9.88), stopped |
 | #2 | 640 | 2e-4 | 5000 | 3.2 M | 9.67 | 9.55 | drift up after 8.92 @2000; generate degenerate |
 | #3 | 640 | 1.5e-4 | 5000 | 3.2 M | 9.76 | 9.72 | same drift shape (peak 9.95 @3750) |
-| (test) | 2560 | 2e-4 | 8 | — | — | — | cgroup OOM at 4.1 GB anon-rss |
+| (test) | 2560 | 2e-4 | 8 | n/a | n/a | n/a | cgroup OOM at 4.1 GB anon-rss |
 | #4b | 1280 | 2e-4 | 1500 | 1.92 M | 9.04 | 9.08 | first healthy run; curve ends down |
 | #5 | 1280 | 2e-4 | 8000 | 10.24 M (~51% corpus) | 8.6776 | 8.6344 | best d128 base; oscillates 8.36–8.78, no sustained drift |
 | #6 | 1280 | 2e-4 | 16000 | 20.48 M (~103% corpus) | 8.5177 | 8.6270 | completed; held-out ≈ run #5 (Δ −0.007) |
@@ -49,7 +49,7 @@ node; when it finishes it supersedes or confirms this point.
 4. **Long schedules at small effective batch drift mid-run**; short
    clean schedules chained via `--base` stay stable.
 
-## Axis 2 — capacity (held-out loss vs parameters)
+## Axis 2: capacity (held-out loss vs parameters)
 
 | Point | params | tokens seen | trainer | held-out / loss | status |
 |---|---|---|---|---|---|
@@ -60,7 +60,7 @@ node; when it finishes it supersedes or confirms this point.
 | SMALL T4 (#7) | 42,484,736 | ~327 M (10,000 × 32,768; ≈16.7 epochs of the 19.5 M-token corpus) | PyTorch, GPU fp16 | 3.652 (train) / 5.8427 (val) | completed 2026-12-01 (was paused at 7600 by quota; resumed); ckpt `ckpt-small-t4-final-10k.pt` (sha256 8e9171450c8625c4…) in the user's shared Drive folder |
 
 The d128 → d512 (SMALL) jump with ~25× more tokens drops loss from
-~8.6 to 3.65 while still incomplete — the capacity axis dominates once
+~8.6 to 3.65 while still incomplete, the capacity axis dominates once
 the token axis saturates (observation 2 above). Cross-trainer caveat
 applies to the SMALL point (fp16 + grad-accum 4 on T4 vs fp32 CPU).
 
@@ -68,12 +68,12 @@ Completed Colab capacity points (2026-12-01, both on the same 19.5 M-token
 corpus, 10,000 steps, batch 8, fp16, lr 1e-3):
 
 - d192/6L: val 5.9153 (train 5.6006).
-- SMALL d512/8L: val 5.8427 (train 3.652) — with grad-accum 4, so ~4× the
+- SMALL d512/8L: val 5.8427 (train 3.652), with grad-accum 4, so ~4× the
   tokens per step and ≈16.7 epochs vs d192's ≈4.2 (if accum 1).
 - Reading: quadrupling width/depth at ~equal steps buys only ~0.07 nats of
   val on this corpus size, while train loss collapses (overfit regime;
   fresh-docs eval puts SMALL's true generalization at ~5.66–5.84). The
-  binding constraint at this scale is DATA BREADTH, not capacity — the
+  binding constraint at this scale is DATA BREADTH, not capacity, the
   phase-4 lever is a larger corpus (fewer epochs), not a bigger model.
   Caveat: tokens/step differ between the two points (grad-accum not
   recorded in the surviving d192 log), so treat as descriptive.
@@ -81,7 +81,7 @@ corpus, 10,000 steps, batch 8, fp16, lr 1e-3):
 Pending capacity points, listed in Addendum 7 and still unrun:
 d192/6L at tb1280/16k steps (pure-Rust, closes the cross-trainer gap).
 
-## Axis 3 — downstream SFT loss vs base quality (same corpus lineage)
+## Axis 3: downstream SFT loss vs base quality (same corpus lineage)
 
 SFT setup: BYVA-owned generated dataset (548 examples, PR #10), tool
 protocol + identity + no-tool, masked loss on response tokens,
@@ -93,25 +93,25 @@ protocol + identity + no-tool, masked loss on response tokens,
 | tb640-era real corpus | ~9.0 | 6.21 | fail |
 | run #5 real corpus | 8.6344 | 3.5522 | 2/8 PASS, both vacuous (effective 0/8) |
 | synthetic 40-doc, d128/4L | 4.34 | 0.4410 | FAIL 0/8 (malformed/wrong calls) |
-| synthetic 40-doc, d64/2L | 0.55 | — | FAIL 0/8 |
-| synthetic 40-doc, d32 | 0.83–0.85 | — | FAIL 0/8 (precision floor ~0.07 never reached) |
+| synthetic 40-doc, d64/2L | 0.55 | n/a | FAIL 0/8 |
+| synthetic 40-doc, d32 | 0.83–0.85 | n/a | FAIL 0/8 (precision floor ~0.07 never reached) |
 
 Observations: SFT loss is monotone in base quality ("dataset
 determines loss" finding, session memory), but behavioral gate success
-requires a base far below the ~8.6 plateau of axis 1 — motivating the
+requires a base far below the ~8.6 plateau of axis 1, motivating the
 capacity lever rather than more SFT tricks.
 
 ## Points still worth collecting
 
-1. ~~d192/6L capacity point~~ — DONE 2026-12-01 (Colab, PyTorch fp16,
+1. ~~d192/6L capacity point~~ : DONE 2026-12-01 (Colab, PyTorch fp16,
    val 5.9153; see axis 2). The pure-Rust 16k-step variant remains open to
    close the cross-trainer gap.
-2. ~~Completion of SMALL run #7 to 10k steps + held-out eval~~ — DONE
+2. ~~Completion of SMALL run #7 to 10k steps + held-out eval~~ : DONE
    2026-12-01 (val 5.8427); SFT on top also done (gate 8/8 with the
    tools-v3 operand-variation set, non-vacuous). Driver preserved in
    `training/session/` (branch `byva/implementation`).
 3. Second seed for run #5/#6 to turn single-seed points into ranges.
 4. tb1280 with gradient checkpointing (not implemented) to probe
    larger effective batches beyond the 4.2 GB cgroup cap.
-5. Phase-4 corpus scale-up (~10× tokens, epochs → ~1) on d192 or SMALL —
+5. Phase-4 corpus scale-up (~10× tokens, epochs → ~1) on d192 or SMALL,
    the confirmed next lever per axis 2 (overfit diagnosis, fresh-docs eval).

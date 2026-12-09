@@ -1,6 +1,6 @@
-# Proposal: A/B Experiment — bf16 Probs in the Tied-CE Path
+# Proposal: A/B Experiment, bf16 Probs in the Tied-CE Path
 
-Status: **EXECUTED — NON-WIN, Path P closed** (2026-12-04). The experiment was
+Status: **EXECUTED, NON-WIN, Path P closed** (2026-12-04). The experiment was
 implemented behind `BYVA_TRAIN_BF16_PROBS=1` (default OFF) and run per the
 design below with the decision rule agreed before running. Result: arm B
 (bf16 probs) is **7.1% slower p50 and loses in 5/5 interleaved pairs**; parity
@@ -31,10 +31,10 @@ s/step on TINY (~0.31x). Eleven acceleration slices established:
    value-identical changes alone.
 3. Two formal ways forward exist (both change arithmetic, so both require a
    D-0008 decision BEFORE implementation is used as a gate number):
-   - **Path F: fused CE** — a new graph node fusing matmul + online softmax +
+   - **Path F: fused CE**, a new graph node fusing matmul + online softmax +
      CE so probs are never materialized. Architectural addition to the
      autodiff graph; parity-gate semantics must be redefined.
-   - **Path P: reduced-precision probs** — compute/store softmax probs (and
+   - **Path P: reduced-precision probs**, compute/store softmax probs (and
      optionally CE intermediates) in bf16. Smaller change, targets the same
      kernel's memory traffic and enables `avx512bf16` dot products on the
      Xeon 6985P-C (avx512bf16 verified present in the sandbox CPU report).
@@ -49,7 +49,7 @@ fused-CE decision needs anyway.
   sandbox report). PyTorch/MKL already exploits bf16 paths in places, which
   is part of why the 2x bar is hard.
 - Softmax probs are bounded in [0,1]; the CE loss consumes them through a
-  log/lookup — bf16's ~8 bits of mantissa introduce relative error ~2^-8
+  log/lookup, bf16's ~8 bits of mantissa introduce relative error ~2^-8
   (~0.4%), which the existing parity gates (max abs loss diff 5e-03, max abs
   weight diff 1e-03) may or may not absorb. That is exactly what the A/B
   must measure, not assume.
@@ -70,7 +70,7 @@ parity harness; fresh workdir, 40 steps; Xeon 6985P-C, 5 cores).
 **Measured for each arm:**
 
 1. Throughput: AdamW p50/p95 s/step, >= 5 runs, report machine-noise band
-   (measured historically at +-15-30% on this box — single-run claims are
+   (measured historically at +-15-30% on this box, single-run claims are
    not acceptable).
 2. Numeric parity vs the f32 arm: max abs loss diff over 40 steps, max abs
    final weight diff, final train loss delta. Compare against the CURRENT
@@ -88,7 +88,7 @@ parity harness; fresh workdir, 40 steps; Xeon 6985P-C, 5 cores).
 - If B fails the parity gates but the deviation is stable and small
   (e.g. loss diff <= 1e-02): bring a formal gate-revision proposal
   (justification: reduced-precision intermediates are standard practice;
-  cite the measured deviation) — the revision itself is a separate decision,
+  cite the measured deviation), the revision itself is a separate decision,
   never a silent gate change.
 - If B is not faster outside noise: record the non-win honestly in
   PERFORMANCE.md and stop Path P; Path F (fused CE) is the only remaining
@@ -109,7 +109,7 @@ parity harness; fresh workdir, 40 steps; Xeon 6985P-C, 5 cores).
 ## Effort estimate
 
 - Implementation behind a flag: CE forward/backward probs conversion +
-  bench arm wiring — roughly one focused session in the sandbox.
+  bench arm wiring, roughly one focused session in the sandbox.
 - Measurement: the bench itself is minutes; the noise-band discipline (>= 5
   runs, interleaved A/B) is the slow part, budget a few hours of wall time
   with no training campaign running (bench load must not share the box).
