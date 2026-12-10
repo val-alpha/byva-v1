@@ -27,6 +27,24 @@ import torch.nn.functional as F
 
 from byva_tokenizer import load_artifact, merge_ranks, encode_content
 
+# D-0034: `--method` is the front door for the standardized track names from
+# D-0033. The hybrid track maps to the P5 per-tensor kernel (the measured
+# reference for that track); the batched P6 variant stays reachable through
+# the fine-grained `--optimizer adamw-rust-batch`.
+METHOD_OPTIMIZERS = {
+    "pytorch": "adamw",
+    "ne2410-hybrid-pytorch": "adamw-rust",
+}
+
+
+def resolve_optimizer_kind(method: str | None, optimizer: str | None) -> str:
+    """Resolves the optimizer kind from --method and/or --optimizer (D-0034)."""
+    if method is not None and optimizer is not None:
+        raise ValueError("use --method or --optimizer, not both")
+    if method is not None:
+        return METHOD_OPTIMIZERS[method]
+    return optimizer or "adamw"
+
 
 @dataclasses.dataclass(frozen=True)
 class ModelConfig:
@@ -546,17 +564,37 @@ def main() -> int:
         help="CUDA autocast fp16 with GradScaler (requires --device cuda)",
     )
     parser.add_argument(
+        "--method",
+        choices=tuple(METHOD_OPTIMIZERS),
+        default=None,
+        help=(
+            "training track by its standard name (D-0033): pytorch (the "
+            "default, torch AdamW) or ne2410-hybrid-pytorch (EXPERIMENT ONLY "
+            "hybrid, maps to the P5 per-tensor Rust kernel); mutually "
+            "exclusive with --optimizer; the batched hybrid variant stays "
+            "reachable via --optimizer adamw-rust-batch"
+        ),
+    )
+    parser.add_argument(
         "--optimizer",
         choices=("adamw", "adamw-rust", "adamw-rust-batch"),
-        default="adamw",
+        default=None,
         help=(
-            "optimizer backend; adamw-rust and adamw-rust-batch are EXPERIMENTAL "
-            "hybrid modes that run the AdamW update in a standalone Rust kernel "
-            "on CPU tensor memory (batched issues one kernel call per step); "
+            "optimizer backend (fine-grained alternative to --method); "
+            "adamw-rust and adamw-rust-batch are EXPERIMENTAL hybrid modes "
+            "that run the AdamW update in a standalone Rust kernel on CPU "
+            "tensor memory (batched issues one kernel call per step); "
             "default stays torch AdamW"
         ),
     )
-    parser.add_argument("--checkpoint", type=Path, default=None)
+    parser.add_argument(
+        "--checkpoint",
+        "--out",
+        dest="checkpoint",
+        type=Path,
+        default=None,
+        help="checkpoint output path (--out is the byva-cli-compatible alias)",
+    )
     parser.add_argument("--resume", action="store_true")
     parser.add_argument(
         "--token-cache",
@@ -568,6 +606,10 @@ def main() -> int:
         ),
     )
     args = parser.parse_args()
+    try:
+        optimizer_kind = resolve_optimizer_kind(args.method, args.optimizer)
+    except ValueError as error:
+        raise SystemExit(str(error))
 
     config = config_by_name(args.config)
     device = torch.device(args.device)
@@ -622,7 +664,7 @@ def main() -> int:
         device=device,
         use_fp16=args.fp16,
         grad_accum=args.grad_accum,
-        optimizer_kind=args.optimizer,
+        optimizer_kind=optimizer_kind,
     )
     first, last = state.loss_history[0], state.loss_history[-1]
     print(f"loss {first:.4f} -> {last:.4f} over {state.step} steps")

@@ -48,17 +48,23 @@ cites its source experiment.
   at the current record (P4) and that failure stays recorded honestly;
   the track remains a long-term research path.
 
-## CLI notes (documented inconsistencies, future cleanup)
+## CLI notes (D-0034)
 
-- D-0022 mentions a `--method ne2410` flag; no such flag exists in the
-  actual CLI. The real entry point is the `byva-cli train` subcommand
-  with `--optimizer adamw|signtrust`.
-- `training/train.py` saves to `--checkpoint` while `byva-cli train`
-  saves to `--out`. Renaming or unifying these flags is future work and
-  is not part of D-0033.
-- A `--method` front-door flag that maps the three standardized names to
-  the underlying flags, with backward compatibility for the existing
-  `--optimizer` values, is proposed future work.
+- `training/train.py` takes `--method pytorch|ne2410-hybrid-pytorch` as
+  the front-door selector by the standard names above. It is mutually
+  exclusive with the fine-grained `--optimizer` flag, which stays for
+  backward compatibility and for the batched hybrid variant
+  (`--optimizer adamw-rust-batch`). With neither flag, the default
+  remains torch AdamW.
+- `byva-cli train` takes `--method ne2410-native` (the only valid
+  value; the subcommand itself is that track) and keeps `--optimizer
+  adamw|signtrust` for the in-track optimizer.
+- Checkpoint output: `training/train.py` accepts `--checkpoint` and its
+  alias `--out`; `byva-cli train` uses `--out`. The earlier
+  inconsistency (only `--checkpoint` on one side, only `--out` on the
+  other) is resolved by D-0034.
+- D-0022 originally mentioned a `--method ne2410` flag that did not
+  exist in the actual CLI; its Revision 3 records the correction.
 
 ## Sources
 
