@@ -34,7 +34,7 @@ fn run(args: &[String]) -> Result<(), String> {
 const fn usage() -> &'static str {
     "usage: byva-cli generate --weights <byva-weights-v1 file> --tokenizer <artifact.json> \
 --prompt <text> [--max-new <count>] [--chat] [--precision fp32|int8] [--tool-loop]\n       byva-cli convert --checkpoint <training checkpoint> --out <byva-weights-v1 file>\n       byva-cli train --shards <dir with manifest.json> --tokenizer <artifact.json> --out <checkpoint> \\
-[--resume] [--steps <count>] [--optimizer adamw|signtrust] [--token-budget <tokens>] \
+[--method ne2410-native] [--resume] [--steps <count>] [--optimizer adamw|signtrust] [--token-budget <tokens>] \
 [--seq-len <n>] [--d-model <n>] [--layers <n>] [--heads <n>] [--ffn <n>] [--vocab <n>] \
 [--seed <n>] [--lr <f64>] [--warmup <steps>] [--eval-every <steps>] [--log-every <steps>] \
 [--floor-ratio <f64>] [--weight-decay <f64>] [--save-init <checkpoint>] [--explain-step] \
@@ -42,6 +42,19 @@ const fn usage() -> &'static str {
 (--sft-data <jsonl> | --identity | --tools) [--repeat <count>] [--resume] [--steps <count>] [--lr <f64>] \
 [--seq-len <n>] [--token-budget <tokens>] [--seed <n>] [--weight-decay <f64>] [--clip-norm <f64>] [--eps <f64>] \
 [--eval-every <steps>] [--log-every <steps>]"
+}
+
+/// D-0034: `byva-cli train` is the `ne2410-native` track, so `--method`
+/// accepts only that name; `--optimizer` keeps selecting the in-track
+/// optimizer.
+fn validate_train_method(raw: &str) -> Result<(), String> {
+    if raw != "ne2410-native" {
+        return Err(format!(
+            "--method must be ne2410-native for this subcommand, found {raw:?}; {}",
+            usage()
+        ));
+    }
+    Ok(())
 }
 
 fn value_at(args: &[String], flag: &str, index: &mut usize) -> Result<String, String> {
@@ -408,6 +421,14 @@ fn train(args: &[String]) -> Result<(), String> {
                         ));
                     }
                 };
+            }
+            "--method" => {
+                // D-0034: the standardized track name (D-0033). This
+                // subcommand IS the ne2410-native track, so the only valid
+                // value restates the track; --optimizer keeps selecting the
+                // in-track optimizer.
+                let raw = value_at(args, "--method", &mut index)?;
+                validate_train_method(&raw)?;
             }
             "--token-budget" => {
                 let raw = value_at(args, "--token-budget", &mut index)?;
@@ -938,7 +959,20 @@ fn sft(args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tool_call_tests {
-    use super::{compact_call_to_json, execute_tool_call};
+    use super::{compact_call_to_json, execute_tool_call, validate_train_method};
+
+    #[test]
+    fn train_method_accepts_only_ne2410_native() {
+        assert!(validate_train_method("ne2410-native").is_ok());
+        let error = validate_train_method("ne2410")
+            .err()
+            .unwrap_or_else(|| panic!("expected rejection"));
+        assert!(error.contains("--method must be ne2410-native"), "{error}");
+        let error = validate_train_method("pytorch")
+            .err()
+            .unwrap_or_else(|| panic!("expected rejection"));
+        assert!(error.contains("--method must be ne2410-native"), "{error}");
+    }
 
     #[test]
     fn compact_calls_convert_to_the_canonical_json_form() {

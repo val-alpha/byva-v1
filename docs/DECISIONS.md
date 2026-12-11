@@ -197,6 +197,14 @@ Add dated entries for material decisions. Record superseded decisions rather tha
   SignTrust stays archived as a non-default flag until a larger-batch/corpus
   run (unchanged from Revision 1). GPU work stays deferred (no validated
   hardware).
+- Revision 3 (2026-12-10, D-0034 flag unification): the CLI flag
+  `--method ne2410` referenced in this record's original text did not
+  exist in the actual CLI; the real entry point was the `byva-cli train`
+  subcommand alone. With D-0033's standardized track names, the
+  subcommand now accepts `--method ne2410-native` (the only valid value;
+  `--optimizer` keeps selecting the in-track optimizer). This is a CLI
+  naming fix only; no change to the optimizer policy, the K6 FAIL
+  record, or any measured number.
 
 ## D-0023: Phase 5 runtime (`byva-weights-v1` container, SplitMix64 parity fixture, scalar fp32 backend first)
 
@@ -628,3 +636,38 @@ so each window isolates exactly its candidate). Results CONFIRM window 1:
   cited in the methods page come from the P4, P5, and P6 records in
   `docs/TRANSFORMER_BLOCK_AUDIT.md` (PR #32, #33, #34) and are quoted
   without re-measurement.
+
+## D-0034: Unified method selector and checkpoint output flags
+
+- Status: Accepted
+- Date: 2026-12-10
+- Decision: the CLI grows a `--method` front door keyed by the D-0033
+  track names, and the checkpoint output flag gets a common spelling
+  across both trainers:
+  1. `training/train.py` accepts `--method pytorch` (maps to the default
+     torch AdamW) and `--method ne2410-hybrid-pytorch` (maps to the P5
+     per-tensor Rust kernel, the measured reference for that track). It
+     is mutually exclusive with the existing `--optimizer` flag, which
+     stays for backward compatibility and for the fine-grained hybrid
+     variants (`adamw-rust`, `adamw-rust-batch`); with neither flag
+     given, the default remains torch AdamW. The checkpoint flag now
+     also accepts `--out` as an alias (`--checkpoint` keeps working),
+     matching `byva-cli`.
+  2. `byva-cli train` accepts `--method ne2410-native` (the only valid
+     value; the subcommand itself is that track). `--optimizer
+     adamw|signtrust` keeps selecting the in-track optimizer, so
+     `--method` and `--optimizer` compose there instead of conflicting.
+  3. D-0022's original text referenced a `--method ne2410` flag that did
+     not exist; its Revision 3 records the correction.
+- Rationale: D-0033 left flag unification as explicit future work. The
+  standardized track names should be usable from the CLI, and the
+  documented `--checkpoint` vs `--out` inconsistency invited mistakes.
+  Both fixes are naming/dispatch only: identical optimizer semantics,
+  identical checkpoint format, identical defaults (torch AdamW stays
+  the default; the hybrid track stays EXPERIMENT ONLY per D-0033).
+- Consequences: docs may now show `--method` as the primary selector
+  (`docs/TRAINING_METHODS.md`, `docs/ONBOARDING.md`). The batched P6
+  variant remains reachable only through `--optimizer
+  adamw-rust-batch`, which keeps P5/P6 measurement provenance
+  unambiguous. No measured number is created or changed by this
+  record; no K6/D-0022 implication beyond the Revision 3 CLI correction.

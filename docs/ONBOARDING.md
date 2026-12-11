@@ -69,9 +69,12 @@ python3 training/train.py --smoke
 ~~~
 
 This uses the `tiny` frozen configuration (D-0013) with byte-level ids
-(D-0015). Useful flags: `--steps`, `--seq-len`, `--batch-size`,
-`--optimizer adamw|adamw-rust|adamw-rust-batch` (the two `adamw-rust` variants
-are the EXPERIMENT ONLY hybrid track, see [TRAINING_METHODS.md](TRAINING_METHODS.md)).
+(D-0015). Useful flags: `--steps`, `--seq-len`, `--batch-size`, and the
+D-0034 selectors: `--method pytorch|ne2410-hybrid-pytorch` (track names,
+D-0033) or the fine-grained `--optimizer adamw|adamw-rust|adamw-rust-batch`
+(the two `adamw-rust` variants are the EXPERIMENT ONLY hybrid track, see
+[TRAINING_METHODS.md](TRAINING_METHODS.md)). Checkpoint output takes
+`--checkpoint` or its alias `--out`.
 
 ## The native (Rust) path
 
@@ -80,13 +83,15 @@ tokenizer artifact:
 
 ~~~bash
 byva-cli train --shards <dir with manifest.json> \
-  --tokenizer artifacts/tokenizer/byva-tokenizer-v1.json --out <ckpt>
+  --tokenizer artifacts/tokenizer/byva-tokenizer-v1.json --out <ckpt> \
+  --method ne2410-native
 byva-cli convert --checkpoint <ckpt> --out <weights.byva>
 byva-cli generate --weights <weights.byva> \
   --tokenizer artifacts/tokenizer/byva-tokenizer-v1.json --prompt "halo"
 ~~~
 
-`byva-cli train` uses the `ne2410-native` track (`--optimizer adamw|signtrust`).
+`byva-cli train` uses the `ne2410-native` track (`--method` accepts only
+that name; `--optimizer adamw|signtrust` selects the in-track optimizer).
 Its measured throughput status is the recorded K6 FAIL in
 [TRANSFORMER_BLOCK_AUDIT.md](TRANSFORMER_BLOCK_AUDIT.md); it is kept as a
 comparison track, not as the default.
